@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repopilot"
+version = "0.1.0"
+description = "仓库级代码维护 Agent：四路召回 + ReWOO/ReAct/Reflexion + 沙箱验证"
+requires-python = ">=3.10"
+dependencies = [
+  "langgraph>=0.2",
+  "langchain-core>=0.3",
+  "langchain-openai>=0.2",
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+  "pydantic>=2.5",
+  "numpy>=1.26",
+  "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+parser = ["tree-sitter>=0.22", "tree-sitter-python>=0.21"]
+graph = ["neo4j>=5.20"]
+otel = ["opentelemetry-sdk>=1.24", "opentelemetry-exporter-otlp>=1.24"]
+dev = ["pytest>=8.0", "ruff>=0.5"]
+
+[project.scripts]
+repopilot = "repopilot.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["repopilot*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"

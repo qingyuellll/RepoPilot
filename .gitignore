@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# 运行数据（索引、worktree、trace、评测报告）
+.repopilot/
+examples/demo_repo/.repopilot/
+examples/demo_repo/.git/
+
+# 前端
+web/node_modules/
+web/.next/
+web/next-env.d.ts
+
+.env
+
+# 演示仓库由 `make-demo` 生成（含独立 .git，不能作为普通文件提交）
+examples/
