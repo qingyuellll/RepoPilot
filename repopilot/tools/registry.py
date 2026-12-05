@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..constants import TOOL_ERROR
+
 READ, WRITE, EXEC = "read", "write", "exec"
 
 
@@ -25,6 +27,7 @@ class ToolContext:
     memory: Any = None
     worktree: Path | None = None
     state: dict = field(default_factory=dict)
+    emit: Any = None          # 可选回调 (type, payload)，工具内部发 warn/信息用
 
 
 @dataclass(slots=True)
@@ -41,7 +44,7 @@ class Tool:
         try:
             raw = self.fn(ctx, **kwargs)
         except Exception as exc:  # noqa: BLE001 - 工具报错要回给模型，不能炸掉循环
-            return f"[tool_error] {self.name}: {type(exc).__name__}: {exc}"
+            return f"{TOOL_ERROR} {self.name}: {type(exc).__name__}: {exc}"
         return aci_clip(raw, self.max_chars)
 
     def schema(self) -> dict:
@@ -61,13 +64,14 @@ class Tool:
 
 def aci_clip(text: str, max_chars: int = 4000) -> str:
     """ACI 化：头尾各留一半，中间标注截断量，并给出"如何取更多"的提示。"""
+    from ..textutil import clip
+
     text = text.replace("\r\n", "\n")
     if len(text) <= max_chars:
         return text
-    head = max_chars // 2
-    tail = max_chars - head
-    return (text[:head] + f"\n... [截断 {len(text) - max_chars} 字符] ...\n"
-            + text[-tail:] + "\n[HINT] 用 read_range(path, start, end) 精确取局部，不要重读全文。")
+    marker = f"\n... [截断 {len(text) - max_chars} 字符] ...\n"
+    body = clip(text, max_chars - 70, tail=True, marker=marker)
+    return body + "\n[HINT] 用 read_range(path, start, end) 精确取局部，不要重读全文。"
 
 
 def number_lines(text: str, start: int = 1) -> str:

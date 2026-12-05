@@ -11,8 +11,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..constants import APPLIED, APPLY_FAILED, TOOL_ERROR
+from ..logging import get_logger
+from ..sandbox.base import RunResult
 from ..textutil import clip
 from .registry import ToolContext, number_lines
+
+log = get_logger("repopilot.tools")
 
 PY_TEST_TARGET_DEFAULT = "tests/"
 TRACEBACK_FRAME = re.compile(r'File "([^"]+)", line (\d+), in (\S+)')
@@ -36,6 +41,13 @@ def _safe_path(ctx: ToolContext, rel: str) -> Path:
     if not str(p).startswith(str(root.resolve())):
         raise ValueError("路径越界，拒绝访问")
     return p
+
+
+def _warn(ctx: ToolContext, message: str) -> None:
+    """工具内部降级/回退的可观测通道：写日志 + 推一条 warn 事件给前端。"""
+    log.warning("%s", message)
+    if ctx.emit:
+        ctx.emit("warn", message=message)
 
 
 # ---------------------------------------------------------------- 只读
@@ -74,13 +86,18 @@ def read_range(ctx: ToolContext, path: str, start: int = 1, end: int = 80) -> st
     p = _safe_path(ctx, path)
     if not p.exists():
         return f"[error] 文件不存在: {path}"
-    start = max(1, int(start))
-    end = min(int(end), start + 400)
+    try:
+        start = int(start)
+        end = int(end)
+    except (TypeError, ValueError):
+        return "[error] start/end 必须是整数"
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(1, start)
+    end = min(max(start, end), len(lines), start + 400)   # 保序、夹在有效范围内、限制单次窗口
     if start > len(lines):
         return f"[error] start={start} 超出文件行数 {len(lines)}"
     seg = lines[start - 1:end]
-    return f"{path}: {start}-{min(end, len(lines))} / {len(lines)}\n" + number_lines("\n".join(seg), start)
+    return f"{path}: {start}-{end} / {len(lines)}\n" + number_lines("\n".join(seg), start)
 
 
 def grep_symbol(ctx: ToolContext, pattern: str) -> str:
@@ -90,9 +107,9 @@ def grep_symbol(ctx: ToolContext, pattern: str) -> str:
     except re.error:
         rx = re.compile(re.escape(pattern))
     hits: list[str] = []
-    for p in root.rglob("*.py"):
-        if set(p.parts) & set(ctx.settings.index_exclude_dirs):
-            continue
+    max_files = 500
+    files = [p for p in root.rglob("*.py") if not (set(p.parts) & set(ctx.settings.index_exclude_dirs))]
+    for p in files[:max_files]:
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -105,6 +122,9 @@ def grep_symbol(ctx: ToolContext, pattern: str) -> str:
                 hits.append(f"{rel}:{i}: {line.strip()[:140]}")
                 if len(hits) >= 40:
                     return "\n".join(hits) + "\n... (命中过多，请缩小 pattern)"
+    if len(files) > max_files:
+        return "\n".join(hits) + f"\n... (已扫 {max_files}/{len(files)} 个文件，请用 search_repo 缩小范围)" if hits else \
+            f"[no match] {pattern}（已扫 {max_files} 个文件）"
     return "\n".join(hits) if hits else f"[no match] {pattern}"
 
 
@@ -192,6 +212,8 @@ def sbfl_rank(ctx: ToolContext, test_target: str | None = None) -> str:
                 cov_json = json.loads(cov_json_path.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001
                 cov_json = {}
+    if res.code in (0, 1) and not cov_json:
+        _warn(ctx, "SBFL：coverage 数据不可用（模块缺失或 --data-file 不兼容），回退到 traceback 帧定位")
 
     frames: dict[tuple[str, int], int] = {}
     for m in TRACEBACK_FRAME.finditer((res.err or "") + (res.out or "")):
@@ -249,14 +271,14 @@ def apply_patch(ctx: ToolContext, patch: str) -> str:
                            encoding="utf-8", errors="replace")
     if check.returncode != 0:
         tmp.unlink(missing_ok=True)
-        return f"[apply failed] git apply --check\n{check.stderr[:800]}"
+        return f"{APPLY_FAILED} git apply --check\n{check.stderr[:800]}"
     real = subprocess.run(["git", "apply", "--whitespace=fix", str(tmp)],
                           cwd=str(root), capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
     tmp.unlink(missing_ok=True)
     if real.returncode != 0:
-        return f"[apply failed]\n{real.stderr[:800]}"
-    return f"[applied] 补丁已写入 {root}（共 {len(patch.splitlines())} 行）"
+        return f"{APPLY_FAILED}\n{real.stderr[:800]}"
+    return f"{APPLIED} 补丁已写入 {root}（共 {len(patch.splitlines())} 行）"
 
 
 def create_file(ctx: ToolContext, path: str, content: str) -> str:
@@ -269,18 +291,32 @@ def create_file(ctx: ToolContext, path: str, content: str) -> str:
 
 
 # ---------------------------------------------------------------- 执行
-def run_test(ctx: ToolContext, target: str | None = None) -> str:
+def execute_test(ctx: ToolContext, target: str | None = None) -> RunResult:
+    """结构化的测试执行结果。verify 节点用 `.ok` 判断，绝不解析字符串。"""
     target = target or PY_TEST_TARGET_DEFAULT
-    res = ctx.sandbox.run(_py(ctx, "pytest", "-x", "-q", target),
-                          timeout=ctx.settings.sandbox_timeout_s)
+    return ctx.sandbox.run(_py(ctx, "pytest", "-x", "-q", target),
+                           timeout=ctx.settings.sandbox_timeout_s)
+
+
+def execute_lint(ctx: ToolContext) -> RunResult:
+    """结构化的静态检查结果：ruff 可用则以其为准，否则 compileall 兜底。"""
+    res = ctx.sandbox.run(_py(ctx, "ruff", "check", "."), timeout=60)
+    if res.code in (0, 1) and "No module named" not in (res.err or ""):
+        return res
+    return ctx.sandbox.run(_py(ctx, "compileall", "-q", "."), timeout=90)
+
+
+def run_test(ctx: ToolContext, target: str | None = None) -> str:
+    """工具版：返回给 LLM 的文本。结构化结果由 verify 节点直接用 execute_test。"""
+    res = execute_test(ctx, target)
     ctx.state.setdefault("test_runs", []).append(
-        {"target": target, "code": res.code, "timed_out": res.timed_out})
+        {"target": target or PY_TEST_TARGET_DEFAULT, "code": res.code, "timed_out": res.timed_out})
     return res.summary()
 
 
 def run_lint(ctx: ToolContext) -> str:
     res = ctx.sandbox.run(_py(ctx, "ruff", "check", "."), timeout=60)
-    if res.code not in (0, 1) or "No module named" in (res.err or ""):
-        res = ctx.sandbox.run(_py(ctx, "compileall", "-q", "."), timeout=90)
-        return "[lint: compileall 降级]\n" + res.summary(1500)
-    return res.summary(2000)
+    if res.code in (0, 1) and "No module named" not in (res.err or ""):
+        return res.summary(2000)
+    fallback = ctx.sandbox.run(_py(ctx, "compileall", "-q", "."), timeout=90)
+    return "[lint: compileall 兜底]\n" + fallback.summary(1500)

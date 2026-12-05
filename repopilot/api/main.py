@@ -6,18 +6,20 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from ..agent.graph import AgentRunner
 from ..config import Settings
+from ..constants import RUN_WAITING, TERMINAL_STATUSES
 from ..indexer.builder import IndexBuilder
 from ..indexer.service import IndexService
 from ..memory.mem0_lite import Mem0Lite
@@ -46,10 +48,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
     )
     state: dict[str, object] = {}
+    _runner_lock = threading.Lock()
 
     def runner() -> AgentRunner:
+        # 双检锁：单例只建一次，避免并发请求各建一个 AgentRunner（各开一套 tracer/检索缓存）
         if "runner" not in state:
-            state["runner"] = AgentRunner(s)
+            with _runner_lock:
+                if "runner" not in state:
+                    state["runner"] = AgentRunner(s)
         return state["runner"]  # type: ignore[return-value]
 
     # ---------------- 基础 ----------------
@@ -125,15 +131,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"run_id": run_id, "status": "resuming"}
 
     @app.get("/api/runs/{run_id}/events")
-    def events(run_id: str, since: int = 0) -> StreamingResponse:
+    async def events(request: Request, run_id: str, since: int = 0) -> StreamingResponse:
         store = runner().store
         if not store.get_run(run_id):
             raise HTTPException(404, "run not found")
 
-        def stream():
+        async def stream():
             last = since
             idle = 0
             while True:
+                # 客户端已断开就退出，避免长任务留下无限 sleep 的僵尸协程
+                if await request.is_disconnected():
+                    return
                 rows = store.events_since(run_id, last)
                 for r in rows:
                     last = r["seq"]
@@ -141,14 +150,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                "ts": r["ts"], "payload": json.loads(r["payload"])}
                     yield f"id: {last}\nevent: {r['type']}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 row = store.get_run(run_id)
-                if row and row["status"] not in ("running", "queued", "waiting_approval") and not rows:
+                if row and row["status"] in TERMINAL_STATUSES and not rows:
                     yield "event: end\ndata: {}\n\n"
                     return
                 if not rows:
                     idle += 1
                     if idle % 20 == 0:
                         yield ": keep-alive\n\n"
-                    time.sleep(0.5)
+                    await asyncio.sleep(0.5)
                 else:
                     idle = 0
 

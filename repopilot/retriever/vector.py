@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 from ..indexer.embed import Embedder
@@ -19,23 +21,27 @@ class VectorIndex:
         self.mat = np.zeros((0, embedder.dim), dtype=np.float32)
         self._version = ""
         self._ready = False
+        self._lock = threading.Lock()
 
     def load(self, force: bool = False) -> "VectorIndex":
         version = self.store.get_meta("index_version", "") or ""
         if self._ready and not force and version == self._version:
             return self
-        ids, blobs, dims = self.store.vectors_all()
-        if ids:
-            dim = dims[0]
-            mat = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(ids), dim)
-            mat = mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-9)
-            self.mat = mat
-        else:
-            self.mat = np.zeros((0, self.embedder.dim), dtype=np.float32)
-        self.ids = ids
-        self._version = version
-        self._ready = True
-        return self
+        with self._lock:                               # 双检：并发 run 只加载一次矩阵
+            if self._ready and not force and version == self._version:
+                return self
+            ids, blobs, dims = self.store.vectors_all()
+            if ids:
+                dim = dims[0]
+                mat = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(ids), dim)
+                mat = mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-9)
+                self.mat = mat
+            else:
+                self.mat = np.zeros((0, self.embedder.dim), dtype=np.float32)
+            self.ids = ids
+            self._version = version
+            self._ready = True
+            return self
 
     def search(self, query: str, k: int = 20) -> list[tuple[str, float]]:
         self.load()

@@ -72,10 +72,12 @@ python -m repopilot.cli --repo examples/demo_repo index --full
 # 3) 校验一致性（改一个文件后再跑，应报告 changed）
 python -m repopilot.cli --repo examples/demo_repo verify
 
-# 4) 跑一次任务（无 API Key 时走 ScriptedLLM 降级，仍能跑通定位与验证）
-python -m repopilot.cli --repo examples/demo_repo ask \
+# 4) 跑一次任务（无 API Key 时走 ScriptedLLM，结果标为 unavailable_llm，不产出修复）
+REPOPILOT_SANDBOX=subprocess python -m repopilot.cli --repo examples/demo_repo ask \
   "test_discount_100_at_20 失败：apply_discount(100,20) 返回 1980.0，期望 80.0" \
   --test tests/test_calc.py
+#   说明：`ask` 需要在沙箱里跑仓库测试。Docker 未启动时，要么显式 REPOPILOT_SANDBOX=subprocess
+#   （仅限可信仓库），要么启动 Docker Desktop。auto 模式在无 Docker 时直接报错，不会静默降级。
 
 # 5) 跑消融并出报告
 python -m repopilot.cli --repo examples/demo_repo eval
@@ -146,7 +148,7 @@ cd web && npm install && npm run dev     # http://localhost:3000
 | 解析 | tree-sitter | 正则 | 符号边界/调用关系的精度 |
 | 向量 | OpenAI embeddings | HashEmbedder | 语义召回质量（链路不断） |
 | 模型 | ChatOpenAI | ScriptedLLM | 不会真的改代码，但定位与验证链路可跑 |
-| 沙箱 | Docker（无网/只读/三限） | git worktree + 子进程 | 隔离强度（非资源限制） |
+| 沙箱 | Docker（无网/只读/三限） | subprocess（需显式 `REPOPILOT_SANDBOX=subprocess`） | 隔离强度（无网络/资源限制） |
 | 图 | Neo4j | SQLite 边 + 内存 BFS | 超大规模查询性能 |
 
 ## 七、已知限制

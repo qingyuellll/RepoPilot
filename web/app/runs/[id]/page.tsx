@@ -80,6 +80,14 @@ export default function RunPage() {
       </h1>
       <p className="hint">{run?.issue}</p>
 
+      {(run?.status === "unavailable_llm" || String(run?.state?.llm) === "scripted") && (
+        <div className="card" style={{ borderColor: "var(--red)", background: "var(--red-soft)" }}>
+          <p style={{ margin: 0, color: "var(--red)", fontWeight: 500 }}>
+            未接入 LLM：本次只验证了定位与验证链路，不会产出代码修复。请配置 REPOPILOT_LLM_API_KEY 后重跑。
+          </p>
+        </div>
+      )}
+
       {run?.status === "waiting_approval" && (
         <div className="card">
           <p className="hint" style={{ margin: 0 }}>

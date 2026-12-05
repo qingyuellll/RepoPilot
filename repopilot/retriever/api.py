@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 
 from ..config import Settings
@@ -41,20 +42,23 @@ class Retriever:
         self.packer = ContextPacker(self.store, settings.map_token_budget, settings.pack_token_budget)
         self._bm25: BM25Index | None = None
         self._bm25_version = ""
+        self._build_lock = threading.Lock()
         self.tracer = tracer
 
     # ---------------- 懒加载 ----------------
     def _bm25_index(self) -> BM25Index:
         version = self.store.get_meta("index_version", "") or ""
         if self._bm25 is None or version != self._bm25_version:
-            t0 = time.time()
-            docs = [(r["id"], f"{r['file']}\n{r['symbol_id']}\n{r['text']}") for r in self.store.all_chunks()]
-            self._bm25 = BM25Index(docs)
-            self._bm25_version = version
-            if self.tracer:
-                with self.tracer.span("retriever.bm25_build", docs=len(docs),
-                                      duration_hint_ms=round((time.time() - t0) * 1000, 1)):
-                    pass
+            with self._build_lock:                     # 双检：并发 run 只建一次 BM25
+                if self._bm25 is None or version != self._bm25_version:
+                    t0 = time.time()
+                    docs = [(r["id"], f"{r['file']}\n{r['symbol_id']}\n{r['text']}") for r in self.store.all_chunks()]
+                    self._bm25 = BM25Index(docs)
+                    self._bm25_version = version
+                    if self.tracer:
+                        with self.tracer.span("retriever.bm25_build", docs=len(docs),
+                                              duration_hint_ms=round((time.time() - t0) * 1000, 1)):
+                            pass
         return self._bm25
 
     def ensure_index(self):

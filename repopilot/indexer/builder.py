@@ -14,12 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import Settings
+from ..constants import FILE_PREFIX
 from .embed import Embedder, get_embedder
 from .models import Chunk, Edge, estimate_tokens
 from .parser import parse_file, parser_backend
 from .store import Store
-
-FILE_PREFIX = "file:"
 
 
 @dataclass(slots=True)

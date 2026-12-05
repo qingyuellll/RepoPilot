@@ -2,7 +2,7 @@
 
 两种实现，同一个协议：
 - `DockerSandbox`：无网络 + 仓库只读挂载 + CPU/内存/时间三限（生产路径）
-- `WorktreeSandbox`：git worktree + 子进程（本机兜底，Docker 不可用时降级）
+- `WorktreeSandbox`：git worktree + 子进程（仅在显式允许时使用，自动模式不会降级到这里）
 
 不变式：**Agent 改的是 worktree，不是 repo。** 因此任何一轮失败都可以一键 reset，
 产物永远是 `diff()` 出来的补丁，而不是"已经改乱的目录"。
@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Protocol
 
 from ..config import Settings
+from ..logging import get_logger
+
+log = get_logger("repopilot.sandbox")
 
 
 @dataclass(slots=True)
@@ -201,12 +204,22 @@ class DockerSandbox(WorktreeSandbox):
 
 
 def get_sandbox(settings: Settings, run_id: str | None = None) -> Sandbox:
+    """按配置选择沙箱。
+
+    安全边界：`subprocess` 沙箱在你本机执行仓库代码，没有任何网络或资源隔离，
+    因此它只接受**显式**指定（REPOPILOT_SANDBOX=subprocess）。`auto` 模式在 Docker
+    daemon 不可用时直接报错，而不是静默降级——执行陌生仓库代码前必须做一次有意识的选择。
+    """
     mode = settings.sandbox
     if mode == "docker":
         return DockerSandbox(settings, run_id)
     if mode == "subprocess":
+        log.warning("使用 subprocess 沙箱：无网络/资源隔离，只应在可信仓库上使用")
         return WorktreeSandbox(settings, run_id)
     docker = DockerSandbox(settings, run_id)
     if docker.available():
         return docker
-    return WorktreeSandbox(settings, run_id)
+    raise RuntimeError(
+        "Docker daemon 未运行，且未显式允许 subprocess 沙箱。"
+        "执行陌生仓库代码前请启动 Docker，或设置 REPOPILOT_SANDBOX=subprocess 自行承担风险。"
+    )

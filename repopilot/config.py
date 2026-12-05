@@ -82,6 +82,22 @@ class Settings:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
 
+    def validate(self) -> "Settings":
+        """对来自环境变量的数值做范围校验，杜绝误配（如 embed_dim=999999 导致 OOM）。"""
+        self.embed_dim = max(32, min(self.embed_dim, 4096))
+        self.max_steps = max(1, min(self.max_steps, 100))
+        self.max_tokens = max(1_000, min(self.max_tokens, 10_000_000))
+        self.wall_clock_s = max(10, min(self.wall_clock_s, 86_400))
+        self.sandbox_timeout_s = max(5, min(self.sandbox_timeout_s, 3600))
+        self.index_watch_interval = max(0.1, self.index_watch_interval)
+        self.index_full_rebuild_interval = max(self.index_watch_interval,
+                                               self.index_full_rebuild_interval)
+        if self.sandbox not in ("auto", "docker", "subprocess"):
+            raise ValueError(f"REPOPILOT_SANDBOX 取值非法: {self.sandbox}（应为 auto|docker|subprocess）")
+        if self.embed_provider not in ("hash", "openai"):
+            raise ValueError(f"REPOPILOT_EMBED_PROVIDER 取值非法: {self.embed_provider}（应为 hash|openai）")
+        return self
+
     @classmethod
     def load(
         cls,
@@ -114,5 +130,6 @@ class Settings:
             require_approval=_e("REPOPILOT_REQUIRE_APPROVAL", "0") in ("1", "true", "True"),
             otel_endpoint=os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT") or None,
         )
+        s.validate()
         s.ensure_dirs()
         return s

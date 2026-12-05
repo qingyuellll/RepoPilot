@@ -16,6 +16,7 @@ from ..config import Settings
 from ..indexer.builder import IndexBuilder
 from ..indexer.graph import get_graph as get_code_graph
 from ..indexer.store import Store
+from ..logging import get_logger
 from ..memory.mem0_lite import Mem0Lite
 from ..memory.memorybank import MemoryBank
 from ..retriever.api import Retriever
@@ -25,9 +26,11 @@ from .llm import get_llm
 from .nodes import AgentRuntime
 from .state import RepoState, initial_state
 
+log = get_logger("repopilot.agent")
+
 
 def make_checkpointer(db_path: Path):
-    """优先 SqliteSaver（可持久化、可跨进程恢复），不可用时退到内存。"""
+    """优先 SqliteSaver（可持久化、可跨进程恢复），不可用时退到内存并记录原因。"""
     try:
         import sqlite3
 
@@ -38,12 +41,14 @@ def make_checkpointer(db_path: Path):
             return SqliteSaver(conn)
         except TypeError:
             return SqliteSaver.from_conn_string(str(db_path))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SqliteSaver 不可用，回退到内存 checkpoint，断点将不持久化：%s", exc)
         try:
             from langgraph.checkpoint.memory import MemorySaver
 
             return MemorySaver()
-        except Exception:
+        except Exception as exc2:  # noqa: BLE001
+            log.warning("MemorySaver 也不可用，禁用 checkpoint：%s", exc2)
             return None
 
 
@@ -102,11 +107,18 @@ class AgentRunner:
         )
         return runtime
 
-    def _graph_for(self, run_id: str, on_event, interrupt: bool = True) -> Any:
+    def _graph_for(self, run_id: str, on_event, interrupt: bool = True) -> tuple[Any, AgentRuntime]:
         runtime = self._make_runtime(run_id, on_event)
         ckpt = make_checkpointer(self.s.db_path)
         gate = ["act"] if (interrupt and self.s.require_approval) else None
-        return build_graph(runtime, ckpt, gate)
+        return build_graph(runtime, ckpt, gate), runtime
+
+    def _cleanup(self, runtime: AgentRuntime, run_id: str) -> None:
+        """回收 worktree：保留 trace 与 events，只删文件副本。"""
+        try:
+            runtime.sandbox.cleanup()
+        except Exception as exc:  # noqa: BLE001 - 清理失败不能掩盖主结果，但要留一条日志
+            log.warning("清理 %s 的 worktree 失败：%s", run_id, exc)
 
     # ---------------- 执行 ----------------
     def run(self, issue: str, test_cmd: str = "tests/", run_id: str | None = None,
@@ -122,26 +134,31 @@ class AgentRunner:
             # 事件落库 → SSE 与回放都从这里读，前端不需要长轮询 state
             self.store.add_event(run_id, type_, payload)
 
-        graph = self._graph_for(run_id, on_event)
+        graph, runtime = self._graph_for(run_id, on_event)
         cfg = {"configurable": {"thread_id": run_id}, "recursion_limit": 40}
         state = initial_state(run_id, repo or str(self.s.repo_root), issue, test_cmd, strategy, routes)
 
-        with self.tracer.span("agent.run", run_id=run_id, strategy=strategy,
-                              routes=list(routes), issue=issue[:120]) as sp:
-            final = graph.invoke(state, cfg)
-            snapshot = graph.get_state(cfg)
-            waiting = bool(snapshot.next) if snapshot else False
-            if waiting:
-                self.store.update_run(run_id, status="waiting_approval",
-                                      state=json.dumps(self._safe(final), ensure_ascii=False))
-                self.store.add_event(run_id, "awaiting_approval", {"next": list(snapshot.next)})
-            else:
-                self.store.update_run(run_id, status=final.get("status", "done"),
-                                      patch=final.get("patch", "")[:20000],
-                                      state=json.dumps(self._safe(final), ensure_ascii=False))
-            sp.set(status=final.get("status"), steps=final.get("steps"),
-                   tokens=final.get("tokens"), patch_bytes=len(final.get("patch", "")))
-            return run_id, final
+        waiting = False
+        try:
+            with self.tracer.span("agent.run", run_id=run_id, strategy=strategy,
+                                  routes=list(routes), issue=issue[:120]) as sp:
+                final = graph.invoke(state, cfg)
+                snapshot = graph.get_state(cfg)
+                waiting = bool(snapshot.next) if snapshot else False
+                if waiting:
+                    self.store.update_run(run_id, status="waiting_approval",
+                                          state=json.dumps(self._safe(final), ensure_ascii=False))
+                    self.store.add_event(run_id, "awaiting_approval", {"next": list(snapshot.next)})
+                else:
+                    self.store.update_run(run_id, status=final.get("status", "done"),
+                                          patch=final.get("patch", "")[:20000],
+                                          state=json.dumps(self._safe(final), ensure_ascii=False))
+                sp.set(status=final.get("status"), steps=final.get("steps"),
+                       tokens=final.get("tokens"), patch_bytes=len(final.get("patch", "")))
+                return run_id, final
+        finally:
+            if not waiting:                     # 停在审批闸前要保留 worktree 供 resume 继续
+                self._cleanup(runtime, run_id)
 
     def resume(self, run_id: str) -> tuple[str, RepoState]:
         """审批通过后从断点继续（checkpoint 恢复，不重跑前面的节点）。"""
@@ -153,15 +170,18 @@ class AgentRunner:
             self.store.add_event(run_id, type_, payload)
 
         # 审批只做一次：恢复时重建一个不带 interrupt 的图（checkpoint 按 thread_id 续上）
-        graph = self._graph_for(run_id, on_event, interrupt=False)
+        graph, runtime = self._graph_for(run_id, on_event, interrupt=False)
         cfg = {"configurable": {"thread_id": run_id}, "recursion_limit": 40}
-        graph.update_state(cfg, {"approved": True, "status": "running"})
-        self.store.update_run(run_id, status="running")
-        final = graph.invoke(None, cfg)
-        self.store.update_run(run_id, status=final.get("status", "done"),
-                              patch=final.get("patch", "")[:20000],
-                              state=json.dumps(self._safe(final), ensure_ascii=False))
-        return run_id, final
+        try:
+            graph.update_state(cfg, {"approved": True, "status": "running"})
+            self.store.update_run(run_id, status="running")
+            final = graph.invoke(None, cfg)
+            self.store.update_run(run_id, status=final.get("status", "done"),
+                                  patch=final.get("patch", "")[:20000],
+                                  state=json.dumps(self._safe(final), ensure_ascii=False))
+            return run_id, final
+        finally:
+            self._cleanup(runtime, run_id)
 
     @staticmethod
     def _safe(state: dict) -> dict:

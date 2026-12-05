@@ -76,6 +76,8 @@ th { font-weight: 500; color: var(--muted); font-size: 12px; }
 .pill.ok { background: var(--teal-soft); border-color: #9fe1cb; color: var(--teal); }
 .pill.failed { background: var(--red-soft); border-color: #f7c1c1; color: var(--red); }
 .pill.running { background: var(--amber-soft); border-color: #fac775; color: var(--amber); }
+.pill.unavailable_llm { background: var(--amber-soft); border-color: #fac775; color: var(--amber); }
+.pill.no_change { background: var(--panel); border-color: var(--line); color: var(--muted); }
 
 .timeline { list-style: none; margin: 0; padding: 0; font-size: 13px; }
 .timeline li {

@@ -17,6 +17,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .logging import get_logger
+
+log = get_logger("repopilot.trace")
+
 _local = threading.local()
 
 
@@ -134,7 +138,8 @@ def _try_otlp():
                     s.set_attribute(k, str(v)[:256])
 
         return export
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log.warning("OpenTelemetry 导出不可用，span 仅落盘 JSONL：%s", exc)
         return None
 
 

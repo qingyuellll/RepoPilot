@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from ..config import Settings
+from ..constants import APPLIED, RUN_FAILED, RUN_NO_CHANGE, RUN_OK, RUN_UNAVAILABLE_LLM, TOOL_ERROR
 from ..indexer.graph import CodeGraph
 from ..indexer.store import Store
 from ..memory.mem0_lite import Mem0Lite
@@ -20,6 +21,7 @@ from ..memory.memorybank import MemoryBank
 from ..retriever.api import Retriever
 from ..textutil import est_tokens
 from ..tools import registry as tools_reg
+from ..tools.impl import execute_lint, execute_test
 from ..tools.registry import ToolContext
 from . import prompts
 from .llm import LLM
@@ -59,6 +61,7 @@ class AgentRuntime:
             retriever=self.retriever, memory=self.memory,
             worktree=getattr(self.sandbox, "worktree", None),
             state={"test_runs": state.get("test_runs", [])},
+            emit=self.emit,
         )
 
     def _budget_exceeded(self, state: RepoState) -> str | None:
@@ -176,17 +179,18 @@ class AgentRuntime:
             if data.get("patch"):
                 out = tools_reg.TOOLS["apply_patch"](ctx, patch=data["patch"])
                 new_obs.append(out)
-                calls.append({"tool": "apply_patch", "ok": out.startswith("[applied]")})
-                patch_applied = out.startswith("[applied]")
+                applied = out.startswith(APPLIED)
+                calls.append({"tool": "apply_patch", "ok": applied})
+                patch_applied = applied
             elif data.get("tool"):
                 name = data["tool"]
                 args = {k: v for k, v in (data.get("args") or {}).items() if k != "?"}
                 if name in tools_reg.TOOLS:
                     out = tools_reg.TOOLS[name](ctx, **args)
                 else:
-                    out = f"[tool_error] 未注册工具 {name}"
+                    out = f"{TOOL_ERROR} 未注册工具 {name}"
                 new_obs.append(f"{name} -> {out[:800]}")
-                calls.append({"tool": name, "ok": not out.startswith("[tool_error]")})
+                calls.append({"tool": name, "ok": not out.startswith(TOOL_ERROR)})
                 self.emit("tool", name=name, args=args, preview=out[:300])
             else:
                 # 无 LLM / 模型没给动作：做一次确定性探测，保证轨迹可解释
@@ -212,18 +216,17 @@ class AgentRuntime:
     def verify(self, state: RepoState) -> dict:
         with self._span("agent.verify") as sp:
             self.emit("stage", stage="verify")
-            ctx = self.tool_ctx(state)
             if state.get("test_cmd"):
-                out = tools_reg.TOOLS["run_test"](ctx, target=state.get("test_cmd"))
-                ok = out.startswith("exit=0")
+                result = execute_test(self.tool_ctx(state), state.get("test_cmd"))
             else:
-                out = tools_reg.TOOLS["run_lint"](ctx)
-                ok = out.startswith("exit=0") or "[lint: compileall 降级]\nexit=0" in out
-            self.emit("verify", ok=ok, log=out[:1200])
+                result = execute_lint(self.tool_ctx(state))
+            ok = result.ok
+            log_text = result.summary()
+            self.emit("verify", ok=ok, log=log_text[:1200])
             sp.set(ok=ok)
-            return {"last_test_ok": ok, "test_runs": [{"log": out[:4000], "ok": ok}],
+            return {"last_test_ok": ok, "test_runs": [{"log": log_text[:4000], "ok": ok}],
                     "patch": getattr(self.sandbox, "diff", lambda: "")() or "",
-                    "tokens": self._add_tokens(state, out)}
+                    "tokens": self._add_tokens(state, log_text)}
 
     # ---------------- ⑤ 反思（Reflexion） ----------------
     def reflect(self, state: RepoState) -> dict:
@@ -260,17 +263,24 @@ class AgentRuntime:
             self.emit("stage", stage="finalize")
             patch = getattr(self.sandbox, "diff", lambda: "")() or state.get("patch", "")
             ok = bool(state.get("last_test_ok"))
-            status = "ok" if (ok and patch) else ("no_change" if not patch else "failed")
+            llm_ready = getattr(self.llm, "name", "scripted") != "scripted"
 
             if ok and patch:
+                status = RUN_OK
                 self.memory.write(
                     f"{state['issue'][:100]} 的修复模式: 改动集中在 "
                     f"{', '.join(c['file'] for c in state.get('candidates', [])[:2])}", kind="pitfall",
                     tags="success")
+            elif not llm_ready:
+                status = RUN_UNAVAILABLE_LLM      # 未接模型：链路跑通，但不是修复结果
+            elif not patch:
+                status = RUN_NO_CHANGE
+            else:
+                status = RUN_FAILED
             self.facts.add(state["issue"], subject="repo")
 
             sp.set(status=status, patch_bytes=len(patch))
-            self.emit("done", status=status, patch=patch[:4000])
+            self.emit("done", status=status, patch=patch[:4000], llm_ready=llm_ready)
             return {"stage": "finalize", "patch": patch, "status": status,
                     "steps": state.get("steps", 0)}
 

@@ -19,7 +19,7 @@ def test_runner_end_to_end(built_index):
     run_id, final = runner.run(ISSUE, "tests/test_calc.py", run_id="testrun01")
 
     assert final["stage"] == "finalize"
-    assert final["status"] in ("no_change", "failed", "ok")
+    assert final["status"] in ("no_change", "failed", "ok", "unavailable_llm")
     assert final["steps"] >= 2
     assert [c["file"] for c in final["candidates"]][0] != "tests/test_calc.py"
 

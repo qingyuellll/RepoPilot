@@ -51,12 +51,12 @@ def est_tokens(text: str) -> int:
     return cn + max(1, (len(text) - cn) // 4)
 
 
-def clip(text: str, max_chars: int, tail: bool = False) -> str:
+def clip(text: str, max_chars: int, tail: bool = False, marker: str | None = None) -> str:
     if len(text) <= max_chars:
         return text
     head = max_chars if not tail else max_chars // 3
     tail_len = 0 if not tail else max_chars - head
-    marker = f"\n... [truncated {len(text) - max_chars} chars] ...\n"
+    m = marker or f"\n... [truncated {len(text) - max_chars} chars] ...\n"
     if tail:
-        return text[:head] + marker + text[-tail_len:]
-    return text[:max_chars] + marker
+        return text[:head] + m + text[-tail_len:]
+    return text[:max_chars] + m

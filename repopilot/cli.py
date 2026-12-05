@@ -46,8 +46,13 @@ def cmd_ask(a: argparse.Namespace) -> int:
 
     s = Settings.load(a.repo, a.data)
     runner = AgentRunner(s)
-    run_id, final = runner.run(a.issue, a.test, strategy=a.strategy,
-                               routes=tuple(a.routes.split(",")))
+    try:
+        run_id, final = runner.run(a.issue, a.test, strategy=a.strategy,
+                                   routes=tuple(a.routes.split(",")))
+    except RuntimeError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        print("[hint] 本地跑可用 REPOPILOT_SANDBOX=subprocess，或启动 Docker Desktop。", file=sys.stderr)
+        return 1
     print(f"run_id={run_id}  status={final.get('status')}  steps={final.get('steps')}  "
           f"tokens={final.get('tokens')}")
     print("候选文件:")

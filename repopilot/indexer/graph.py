@@ -10,9 +10,8 @@ import os
 from collections import defaultdict, deque
 from typing import Iterable
 
+from ..constants import FILE_PREFIX
 from .store import Store
-
-FILE_PREFIX = "file:"
 
 
 class CodeGraph:
