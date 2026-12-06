@@ -1,51 +1,35 @@
 """索引服务：**独立进程**。
 
 为什么必须独立：索引是 CPU/IO 密集、可离线批量、脏了可以重建；
-Agent 进程是 IO 等待型、要求低延迟、不能因为一次全量重建卡住。
+Agent 进程是 IO 等待型、要求低延迟，不能因为一次全量重建卡住。
 两者放一个进程里，一次大仓库重建就能让 API handler 超时。
 
 职责：
 1. 每 `watch_interval` 秒做一次增量（按 sha1 diff）；
 2. 每 `full_rebuild_interval` 秒做一次全量重建（清掉增量累积的悬挂数据）；
 3. 写心跳与最近报告，供 API/前端读取；
-4. 文件锁防止起两个服务互相踩。
+4. 操作系统文件锁防止起两个服务互相踩；进程崩溃时锁由内核释放。
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 import time
-from pathlib import Path
 
 from ..config import Settings
+from ..locking import FileLock, LockBusy
+from ..logging import get_logger
 from ..trace import Tracer
 from .builder import IndexBuilder, IndexReport
 
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        if os.name == "nt":
-            import ctypes
-
-            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-            if not h:
-                return False
-            ctypes.windll.kernel32.CloseHandle(h)
-            return True
-        os.kill(pid, 0)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+log = get_logger("repopilot.indexer.service")
 
 
 class IndexService:
     def __init__(self, settings: Settings | None = None) -> None:
         self.s = settings or Settings.load()
         self.builder = IndexBuilder(self.s)
-        self.tracer = Tracer(self.s.trace_dir)
-        self.lock_path = self.s.data_dir / "indexer.lock"
+        self.tracer = Tracer(self.s.trace_dir, otel_endpoint=self.s.otel_endpoint)
         self._last_full = 0.0
         self._last_report: dict = {}
 
@@ -53,7 +37,8 @@ class IndexService:
     def step(self, force_full: bool = False) -> IndexReport:
         with self.tracer.span("indexer.step", force_full=force_full,
                               watch=self.s.index_watch_interval) as sp:
-            need_full = force_full or (time.time() - self._last_full > self.s.index_full_rebuild_interval)
+            need_full = force_full or (
+                time.time() - self._last_full > self.s.index_full_rebuild_interval)
             rep = self.builder.full_rebuild() if need_full else self.builder.incremental()
             if need_full:
                 self._last_full = time.time()
@@ -67,59 +52,68 @@ class IndexService:
 
     # ---------------- 常驻 ----------------
     def serve(self, once: bool = False, max_cycles: int | None = None) -> None:
-        if not once and not self._acquire_lock():
-            print(f"[indexer] 已有服务在运行（{self.lock_path}），退出", file=sys.stderr)
-            return
+        lock = None
+        if not once:
+            lock = FileLock(self.s.data_dir / "service.lock", timeout=0.0)
+            try:
+                lock.acquire()
+            except LockBusy:
+                log.error("已有索引服务在运行（%s），本次退出", lock.path)
+                print(f"[indexer] 已有服务在运行（{lock.path}），退出")
+                return
         try:
-            self._write_lock()
             if once:
                 rep = self.step(force_full=True)
                 print(json.dumps(rep.as_dict(), ensure_ascii=False, indent=2))
                 return
             self._last_full = 0.0
             cycle = 0
+            log.info("索引服务启动 repo=%s interval=%ss full_every=%ss",
+                     self.s.repo_root, self.s.index_watch_interval,
+                     self.s.index_full_rebuild_interval)
             print(f"[indexer] watch={self.s.repo_root} interval={self.s.index_watch_interval}s "
                   f"full_every={self.s.index_full_rebuild_interval}s")
+            stop_flag = self.s.data_dir / "stop.flag"
             while True:
-                for path in self.s.data_dir.glob("stop.flag"):
-                    path.unlink(missing_ok=True)
-                    print("[indexer] stop.flag 检测到，退出")
+                if stop_flag.exists():
+                    stop_flag.unlink(missing_ok=True)
+                    log.info("检测到 stop.flag，索引服务退出")
                     return
                 try:
                     rep = self.step()
                     if rep.added or rep.modified or rep.deleted or rep.mode == "full":
-                        print(f"[indexer] {rep.mode} +{rep.added}/~{rep.modified}/-{rep.deleted} "
-                              f"sym={rep.symbols} edge={rep.edges} v={rep.index_version} "
-                              f"{rep.duration_ms:.0f}ms")
-                except Exception as exc:  # noqa: BLE001 - 常驻服务不能因单次失败退出
-                    print(f"[indexer] step failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                        log.info("index %s +%s/~%s/-%s sym=%s edge=%s v=%s %.0fms",
+                                 rep.mode, rep.added, rep.modified, rep.deleted,
+                                 rep.symbols, rep.edges, rep.index_version, rep.duration_ms)
+                except Exception:  # noqa: BLE001 - 常驻服务不能因单次失败退出
+                    log.exception("索引 step 失败，下一轮重试")
                 cycle += 1
                 if max_cycles and cycle >= max_cycles:
                     return
-                time.sleep(self.s.index_watch_interval)
+                time.sleep(max(0.5, self.s.index_watch_interval))
+        except KeyboardInterrupt:
+            log.info("索引服务收到中断，退出")
         finally:
-            self.lock_path.unlink(missing_ok=True)
-
-    def _acquire_lock(self) -> bool:
-        if not self.lock_path.exists():
-            return True
-        try:
-            pid = int(self.lock_path.read_text().strip() or "0")
-        except ValueError:
-            return True
-        return not _pid_alive(pid)
-
-    def _write_lock(self) -> None:
-        self.lock_path.write_text(str(os.getpid()))
+            if lock is not None:
+                lock.release()
 
     def status(self) -> dict:
-        raw = self.builder.store.get_meta("service_last_report")
-        hb = self.builder.store.get_meta("service_heartbeat")
+        store = self.builder.store
+        raw = store.get_meta("service_last_report")
+        hb = store.get_meta("service_heartbeat")
+        try:
+            heartbeat = float(hb) if hb else None
+        except (TypeError, ValueError):
+            heartbeat = None
+        try:
+            last_report = json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            last_report = None
         return {
-            "index_version": self.builder.store.get_meta("index_version"),
-            "indexed_at": self.builder.store.get_meta("indexed_at"),
-            "heartbeat": float(hb) if hb else None,
-            "last_report": json.loads(raw) if raw else None,
+            "index_version": store.get_meta("index_version"),
+            "indexed_at": store.get_meta("indexed_at"),
+            "heartbeat": heartbeat,
+            "last_report": last_report,
             "verify": self.builder.verify(),
         }
 
@@ -135,11 +129,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-cycles", type=int, default=None)
     a = ap.parse_args(argv)
 
-    s = Settings.load(a.repo, a.data)
+    try:
+        s = Settings.load(a.repo, a.data)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[indexer] 配置加载失败：{type(exc).__name__}: {exc}")
+        return 2
     if a.watch_interval:
-        s.index_watch_interval = a.watch_interval
+        s.index_watch_interval = max(0.5, a.watch_interval)
     if a.full_every:
-        s.index_full_rebuild_interval = a.full_every
+        s.index_full_rebuild_interval = max(60.0, a.full_every)
 
     svc = IndexService(s)
     if a.status:

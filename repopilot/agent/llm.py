@@ -18,32 +18,56 @@ from ..textutil import est_tokens
 
 log = get_logger("repopilot.llm")
 JSON_BLOCK = re.compile(r"```(?:json)?\s*([\s\S]*?)```")
+DIFF_BLOCK = re.compile(r"```(?:diff|patch)\s*([\s\S]*?)```")
 
 
 class LLM(Protocol):
     name: str
+    produces_patches: bool
 
     def text(self, prompt: str, system: str | None = None) -> str: ...
     def json(self, prompt: str, system: str | None = None) -> dict[str, Any]: ...
     @property
     def tokens_used(self) -> int: ...
+    @property
+    def last_tokens(self) -> int: ...
+
+
+def _looks_like_diff(text: str) -> bool:
+    return text.lstrip().startswith("---") and "@@" in text and "+++ " in text
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
+    """从模型输出里取第一个完整 JSON 对象。
+
+    旧实现用贪婪正则 `\\{[\\s\\S]*\\}`：响应里有两个对象时整体非法，直接返回空 dict；
+    模型直接回 unified diff 时也变成空 dict，act 于是看不到补丁。
+    这里用 raw_decode 在第一个 `{`/`[` 处解析，解析失败继续找下一个起点；
+    纯 diff 响应转换成 {"patch": ...}。
+    """
     raw = raw.strip()
     if not raw:
         return {}
+    diff_block = DIFF_BLOCK.search(raw)
+    if diff_block and _looks_like_diff(diff_block.group(1)):
+        return {"patch": diff_block.group(1).strip()}
+    if _looks_like_diff(raw):
+        return {"patch": raw}
     m = JSON_BLOCK.search(raw)
     if m:
-        raw = m.group(1)
-    for pattern in (r"\{[\s\S]*\}", r"\[[\s\S]*\]"):
-        m2 = re.search(pattern, raw)
-        if m2:
-            try:
-                val = json.loads(m2.group(0))
-                return val if isinstance(val, dict) else {"items": val}
-            except json.JSONDecodeError:
-                continue
+        raw = m.group(1).strip()
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch not in "{[":
+            continue
+        try:
+            val, _ = decoder.raw_decode(raw, idx)
+        except json.JSONDecodeError:
+            continue
+        return val if isinstance(val, dict) else {"items": val}
+    if _looks_like_diff(raw):
+        return {"patch": raw}
+    log.warning("LLM 响应无法解析为 JSON，已忽略前 200 字符：%s", raw[:200])
     return {}
 
 
@@ -65,6 +89,7 @@ class _TokenCounter:
 
 class OpenAILLM:
     name = "openai"
+    produces_patches = True
 
     def __init__(self, settings: Settings) -> None:
         if not settings.llm_api_key:
@@ -75,28 +100,47 @@ class OpenAILLM:
             "model": settings.llm_model,
             "temperature": settings.llm_temperature,
             "api_key": settings.llm_api_key,
+            "timeout": settings.llm_timeout_s,
+            "max_retries": settings.llm_max_retries,
+            "max_tokens": settings.llm_max_tokens,
         }
         if settings.llm_base_url:
             kwargs["base_url"] = settings.llm_base_url
         self.model = ChatOpenAI(**kwargs)
         self.name = settings.llm_model
         self._tokens = _TokenCounter()
+        self._local = threading.local()
 
     @property
     def tokens_used(self) -> int:
         return self._tokens.value()
 
-    def _account(self, prompt: str, resp_content: str, usage: dict | None) -> None:
+    @property
+    def last_tokens(self) -> int:
+        """最近一次调用的 token 数。并发 run 各自线程读取，不会把别人的用量算进来。"""
+        return int(getattr(self._local, "last", 0) or 0)
+
+    def _account(self, prompt: str, resp_content: str, usage: dict | None,
+                 metadata: dict | None = None) -> int:
         real = 0
         if usage:
             real = int(usage.get("input_tokens", 0) or 0) + int(usage.get("output_tokens", 0) or 0)
-        self._tokens.add(real if real > 0 else est_tokens(prompt) + est_tokens(resp_content))
+        if real == 0 and metadata:
+            token_usage = metadata.get("token_usage") or metadata.get("usage") or {}
+            if isinstance(token_usage, dict):
+                real = int(token_usage.get("prompt_tokens", 0) or 0) + \
+                    int(token_usage.get("completion_tokens", 0) or 0)
+        n = real if real > 0 else est_tokens(prompt) + est_tokens(resp_content)
+        self._tokens.add(n)
+        self._local.last = n
+        return n
 
     def text(self, prompt: str, system: str | None = None) -> str:
         msgs = ([("system", system)] if system else []) + [("user", prompt)]
         resp = self.model.invoke(msgs)
         usage = getattr(resp, "usage_metadata", None) or None
-        self._account(prompt, str(resp.content), usage)
+        metadata = getattr(resp, "response_metadata", None) or None
+        self._account(prompt, str(resp.content), usage, metadata)
         return str(resp.content)
 
     def json(self, prompt: str, system: str | None = None) -> dict[str, Any]:
@@ -112,20 +156,29 @@ class ScriptedLLM:
     """
 
     name = "scripted"
+    produces_patches = False
 
     def __init__(self, script: dict[str, str] | None = None) -> None:
         self.script = script or {}
         self._tokens = _TokenCounter()
+        self._local = threading.local()
 
     @property
     def tokens_used(self) -> int:
         return self._tokens.value()
 
+    @property
+    def last_tokens(self) -> int:
+        return int(getattr(self._local, "last", 0) or 0)
+
     def text(self, prompt: str, system: str | None = None) -> str:
         for key, val in self.script.items():
             if key in prompt or key in (system or ""):
-                self._tokens.add(est_tokens(prompt) + est_tokens(val))
+                n = est_tokens(prompt) + est_tokens(val)
+                self._tokens.add(n)
+                self._local.last = n
                 return val
+        self._local.last = est_tokens(prompt)
         return ""
 
     def json(self, prompt: str, system: str | None = None) -> dict[str, Any]:

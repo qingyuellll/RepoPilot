@@ -6,12 +6,16 @@ Neo4j 作为可选适配：需要时用 `Neo4jGraph`，接口一致。
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from collections import defaultdict, deque
 from typing import Iterable
 
 from ..constants import FILE_PREFIX
+from ..logging import get_logger
 from .store import Store
+
+log = get_logger("repopilot.graph")
 
 
 class CodeGraph:
@@ -167,14 +171,18 @@ class CodeGraph:
 class Neo4jGraph:
     """可选适配：把边灌进 Neo4j，用 Cypher 做多跳与路径查询。
 
-    只在 REPOPILOT_GRAPH_BACKEND=neo4j 时启用；未安装 driver 时构造即抛错并由 factory 兜底。
+    只在 REPOPILOT_GRAPH_BACKEND=neo4j 时启用。凭据必须显式提供——
+    默认口令 `neo4j/neo4j` 等于把图数据库暴露给同网段的任何人。
+    同步按仓库隔离，只删除本仓库的节点，绝不 `MATCH (n) DETACH DELETE n`。
     """
 
     def __init__(self, uri: str, user: str, password: str) -> None:
-        from neo4j import GraphDatabase  # noqa: F401
+        from neo4j import GraphDatabase
 
+        if not uri or not user or not password:
+            raise ValueError("Neo4j 必须配置 NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD")
         self.driver = GraphDatabase.driver(uri, auth=(user, password))
-        self.store = None
+        self.store: Store | None = None
 
     @classmethod
     def available(cls) -> bool:
@@ -186,26 +194,53 @@ class Neo4jGraph:
         except Exception:  # noqa: BLE001
             return False
 
+    @staticmethod
+    def repo_key(store: Store) -> str:
+        return hashlib.sha1(str(store.db_path).encode("utf-8")).hexdigest()[:16]
+
     def sync_from(self, store: Store) -> None:
         self.store = store
-        with self.driver.session() as s:
-            s.run("MATCH (n) DETACH DELETE n")
-            for sym in store.all_symbols():
-                s.run("MERGE (n:Symbol {id:$id}) SET n.name=$name, n.file=$file, n.kind=$kind",
-                      id=sym["id"], name=sym["qualname"], file=sym["file"], kind=sym["kind"])
-            for src, dst, etype, conf in store.all_edges():
-                s.run(
-                    "MATCH (a {id:$src}) MATCH (b {id:$dst}) MERGE (a)-[r:REL {type:$t}]->(b) SET r.conf=$c",
-                    src=src, dst=dst, t=etype, c=conf,
-                )
+        repo = self.repo_key(store)
+        symbols = list(store.all_symbols())
+        edges = list(store.all_edges())
+        version = store.get_meta("index_version", "") or ""
+        if store.get_meta(f"neo4j_synced:{repo}") == version:
+            return
 
-    def paths(self, src: str, dst: str, max_depth: int = 4) -> list[list[str]]:
+        def write(tx) -> None:
+            tx.run("MATCH (n:RepoPilot {repo:$repo}) DETACH DELETE n", repo=repo)
+            tx.run(
+                "UNWIND $rows AS row "
+                "MERGE (n:RepoPilot:Symbol {id:row.id, repo:$repo}) "
+                "SET n.name=row.name, n.file=row.file, n.kind=row.kind",
+                rows=[{"id": s["id"], "name": s["qualname"], "file": s["file"],
+                       "kind": s["kind"]} for s in symbols],
+                repo=repo,
+            )
+            tx.run(
+                "UNWIND $rows AS row "
+                "MATCH (a:RepoPilot {id:row.src, repo:$repo}) "
+                "MATCH (b:RepoPilot {id:row.dst, repo:$repo}) "
+                "MERGE (a)-[r:REL {type:row.t}]->(b) SET r.conf=row.c",
+                rows=[{"src": src, "dst": dst, "t": etype, "c": conf}
+                      for src, dst, etype, conf in edges],
+                repo=repo,
+            )
+
+        with self.driver.session() as session:
+            session.execute_write(write)
+        store.set_meta(f"neo4j_synced:{repo}", version)
+
+    def paths(self, src: str, dst: str, max_depth: int = 4,
+              repo: str = "") -> list[list[str]]:
+        depth = max(1, min(int(max_depth), 8))
         cypher = (
-            f"MATCH p=(a {{id:$src}})-[:REL*1..{max_depth}]->(b {{id:$dst}}) "
+            f"MATCH p=(a:RepoPilot {{id:$src, repo:$repo}})-[:REL*1..{depth}]->"
+            "(b:RepoPilot {id:$dst, repo:$repo}) "
             "RETURN [n IN nodes(p) | n.id] AS ids LIMIT 5"
         )
         with self.driver.session() as s:
-            return [r["ids"] for r in s.run(cypher, src=src, dst=dst)]
+            return [r["ids"] for r in s.run(cypher, src=src, dst=dst, repo=repo)]
 
     def close(self) -> None:
         self.driver.close()
@@ -215,14 +250,14 @@ def get_graph(store: Store):
     if Neo4jGraph.available():
         try:
             g = Neo4jGraph(
-                os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
-                os.environ.get("NEO4J_USER", "neo4j"),
-                os.environ.get("NEO4J_PASSWORD", "neo4j"),
+                os.environ.get("NEO4J_URI", ""),
+                os.environ.get("NEO4J_USER", ""),
+                os.environ.get("NEO4J_PASSWORD", ""),
             )
             g.sync_from(store)
             return _Neo4jCompat(g, store)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 - 图后端不可用时明确告警并回落 SQLite
+            log.warning("Neo4j 后端不可用，回退 SQLite 图：%s: %s", type(exc).__name__, exc)
     return CodeGraph(store)
 
 
@@ -235,7 +270,9 @@ class _Neo4jCompat(CodeGraph):
 
     def shortest_path(self, src: str, dst: str, max_depth: int = 6) -> list[str] | None:
         try:
-            res = self._neo.paths(src, dst, min(max_depth, 4))
+            res = self._neo.paths(src, dst, min(max_depth, 4),
+                                  repo=Neo4jGraph.repo_key(self.store))
             return res[0] if res else None
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Neo4j 路径查询失败，回退本地 BFS：%s", exc)
             return super().shortest_path(src, dst, max_depth)

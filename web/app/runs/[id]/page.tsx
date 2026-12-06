@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
-import { API, Hit, ToolEvent, fmtTime, jget, jpost } from "@/lib/api";
+import { Hit, ToolEvent, apiUrl, fmtTime, jget, jpost } from "@/lib/api";
 
 type RunDetail = {
   id: string;
@@ -28,12 +28,14 @@ export default function RunPage() {
   const [events, setEvents] = useState<ToolEvent[]>([]);
   const [run, setRun] = useState<RunDetail | null>(null);
   const [spans, setSpans] = useState<Record<string, unknown>[]>([]);
+  const [approving, setApproving] = useState(false);
+  const [approveError, setApproveError] = useState("");
   const esRef = useRef<EventSource | null>(null);
 
   // SSE：断线自动重连时用 Last-Event-ID 续上，不重复渲染
   useEffect(() => {
     if (!runId) return;
-    const es = new EventSource(`${API}/api/runs/${runId}/events?since=0`);
+    const es = new EventSource(apiUrl(`/api/runs/${runId}/events?since=0`));
     esRef.current = es;
     const push = (ev: MessageEvent) => {
       try {
@@ -41,8 +43,8 @@ export default function RunPage() {
         setEvents((prev) => (prev.some((e) => e.seq === data.seq) ? prev : [...prev, data]));
       } catch { /* ignore keep-alive */ }
     };
-    ["stage", "evidence", "candidate", "plan", "tool", "sbfl", "verify", "done",
-     "index", "warn", "error", "awaiting_approval"].forEach((t) =>
+    ["stage", "evidence", "candidate", "plan", "tool", "proposed", "sbfl", "verify",
+     "done", "index", "warn", "error", "awaiting_approval", "handoff"].forEach((t) =>
       es.addEventListener(t, push as EventListener)
     );
     es.addEventListener("end", () => es.close());
@@ -71,6 +73,26 @@ export default function RunPage() {
     () => ((run?.state?.candidates as Hit[]) ?? []),
     [run]
   );
+  const pendingPatch = useMemo(
+    () => String(run?.state?.pending_patch ?? ""),
+    [run]
+  );
+  const pendingFiles = useMemo(
+    () => ((run?.state?.pending_files as string[]) ?? []),
+    [run]
+  );
+
+  const approve = async () => {
+    setApproving(true);
+    setApproveError("");
+    try {
+      await jpost(`/api/runs/${runId}/approve`, {});
+    } catch (e) {
+      setApproveError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setApproving(false);
+    }
+  };
 
   return (
     <>
@@ -91,11 +113,30 @@ export default function RunPage() {
       {run?.status === "waiting_approval" && (
         <div className="card">
           <p className="hint" style={{ margin: 0 }}>
-            已暂停在写操作前，等待人工审批（interrupt_before=act）。
+            已暂停在写操作前，等待人工审批（interrupt_before=apply）。
           </p>
-          <button className="primary" onClick={() => jpost(`/api/runs/${runId}/approve`, {})}>
-            批准并继续
+          {pendingFiles.length > 0 && (
+            <p className="mono" style={{ fontSize: 12 }}>
+              待写入：{pendingFiles.join(", ")}
+            </p>
+          )}
+          {pendingPatch && (
+            <>
+              <h2>待审批补丁</h2>
+              <div className="diff" style={{ maxHeight: 240, overflow: "auto" }}>
+                {diffLines(pendingPatch)}
+              </div>
+            </>
+          )}
+          {!pendingPatch && (
+            <p className="hint">当前没有已提出的补丁，批准后只会继续只读探索与验证。</p>
+          )}
+          <button className="primary" disabled={approving} onClick={approve}>
+            {approving ? "提交中…" : "批准并继续"}
           </button>
+          {approveError && (
+            <p style={{ color: "var(--red)", marginBottom: 0 }}>{approveError}</p>
+          )}
         </div>
       )}
 
@@ -174,7 +215,11 @@ export default function RunPage() {
       </div>
 
       <h2>补丁</h2>
-      <div className="diff">{run?.patch ? diffLines(run.patch) : "(尚无补丁)"}</div>
+      <div className="diff">
+        {run?.patch || pendingPatch
+          ? diffLines(run?.patch || pendingPatch)
+          : "(尚无补丁)"}
+      </div>
     </>
   );
 }

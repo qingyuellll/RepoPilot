@@ -29,8 +29,9 @@ class MemoryHit:
 class MemoryBank:
     def __init__(self, store: Store, half_life_h: float = 72.0, max_items: int = 500) -> None:
         self.store = store
-        self.half_life_h = half_life_h
-        self.max_items = max_items
+        # 半衰期必须为正：0 会让 retention 恒为 0，所有记忆被立即判死
+        self.half_life_h = max(0.1, float(half_life_h))
+        self.max_items = max(1, int(max_items))
 
     def _retention(self, row) -> float:
         dt_h = max(0.0, (time.time() - (row["last_access"] or row["created"])) / 3600.0)
@@ -38,8 +39,12 @@ class MemoryBank:
         return decay * float(row["strength"] or 1.0)
 
     def write(self, text: str, kind: str = "episode", tags: str = "", strength: float = 1.0) -> str:
+        text = (text or "").strip()
+        if not text:
+            return ""
         mid = short_id(kind, text[:120])
-        self.store.add_memory(mid, kind, text, strength=strength, tags=tags)
+        self.store.add_memory(mid, kind, text[:4000], strength=max(0.1, float(strength)),
+                              tags=(tags or "")[:200])
         self._prune()
         return mid
 
@@ -52,7 +57,10 @@ class MemoryBank:
             self.store.delete_memory(r["id"])
 
     def recall(self, query: str, k: int = 5, kind: str | None = None) -> list[MemoryHit]:
-        q = set(tokenize(query))
+        k = max(0, int(k))
+        if k == 0:
+            return []
+        q = set(tokenize(query or ""))
         hits: list[MemoryHit] = []
         for row in self.store.list_memories(kind=kind, limit=self.max_items):
             terms = set(tokenize(row["text"]))

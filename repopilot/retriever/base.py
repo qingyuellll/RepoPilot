@@ -42,10 +42,12 @@ class FileHit:
     score: float
     routes: list[str]
     symbols: list[str]
+    tokens: int = 0
 
     def as_dict(self) -> dict:
         return {"file": self.file, "score": round(self.score, 4),
-                "routes": self.routes, "symbols": self.symbols[:5]}
+                "routes": self.routes, "symbols": self.symbols[:5],
+                "tokens": self.tokens}
 
 
 def chunk_row_to_evidence(row: sqlite3.Row, route: str, score: float, reason: str = "") -> Evidence:

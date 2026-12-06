@@ -1,8 +1,14 @@
 """检索总入口：四路召回 → RRF → 启发式重排 → 预算打包。
 
-所有可选开关都用"参数"表达（routes / rerank / llm），
+所有可选开关都用参数表达（routes / rerank / llm），
 这样 eval/ablations.py 只需要改参数组合，不需要改代码路径——
-消融实验的前提是"同一条代码路径、只换开关"。
+消融实验的前提是同一条代码路径、只换开关。
+
+审计修复点：
+1. `rerank` 真正贯穿 search/locate/context，三处不再各自写死默认值。
+2. 测试文件判定统一使用 `pathutil.is_test_path`，不再用 `"/test" in file` 这种误判。
+3. 向量路失败时记录错误并让本路返回空，其余三路继续工作。
+4. 图种子从符号命中批量取 chunk，不再逐条查询。
 """
 from __future__ import annotations
 
@@ -14,16 +20,19 @@ from ..indexer.builder import IndexBuilder
 from ..indexer.embed import Embedder, get_embedder
 from ..indexer.graph import CodeGraph, get_graph
 from ..indexer.store import Store
+from ..logging import get_logger
+from ..pathutil import is_source_file, is_test_path
 from .base import Evidence, FileHit
 from .bm25 import BM25Index
 from .fusion import coverage_bonus, rrf
 from .graph_route import GraphRoute
 from .packer import ContextPacker
-from .rerank import heuristic_rerank, llm_rerank
+from .rerank import heuristic_rerank, llm_rerank, wants_test_change
 from .symbol_route import SymbolRoute
 from .vector import VectorIndex
 
 DEFAULT_ROUTES = ("symbol", "bm25", "vector", "graph")
+log = get_logger("repopilot.retriever")
 
 
 class Retriever:
@@ -44,6 +53,7 @@ class Retriever:
         self._bm25_version = ""
         self._build_lock = threading.Lock()
         self.tracer = tracer
+        self.vector_error = ""
 
     # ---------------- 懒加载 ----------------
     def _bm25_index(self) -> BM25Index:
@@ -52,7 +62,8 @@ class Retriever:
             with self._build_lock:                     # 双检：并发 run 只建一次 BM25
                 if self._bm25 is None or version != self._bm25_version:
                     t0 = time.time()
-                    docs = [(r["id"], f"{r['file']}\n{r['symbol_id']}\n{r['text']}") for r in self.store.all_chunks()]
+                    docs = [(r["id"], f"{r['file']}\n{r['symbol_id']}\n{r['text']}")
+                            for r in self.store.all_chunks()]
                     self._bm25 = BM25Index(docs)
                     self._bm25_version = version
                     if self.tracer:
@@ -69,47 +80,54 @@ class Retriever:
                    k_each: int = 20) -> dict[str, list[tuple[str, float, str]]]:
         out: dict[str, list[tuple[str, float, str]]] = {}
 
-        sym_hits: list[tuple[str, float, str]] = []
         if "symbol" in routes:
-            sym_hits = self.symbol_route.search(query, k=k_each)
-            out["symbol"] = [(c, s, r) for c, s, r in sym_hits]
+            out["symbol"] = self.symbol_route.search(query, k=k_each)
 
         if "bm25" in routes:
             out["bm25"] = [(c, s, "BM25 文本命中") for c, s in self._bm25_index().search(query, k=k_each)]
 
         if "vector" in routes:
-            out["vector"] = [(c, s, "向量语义命中") for c, s in self.vector_index.search(query, k=k_each)]
+            try:
+                out["vector"] = [(c, s, "向量语义命中")
+                                 for c, s in self.vector_index.search(query, k=k_each)]
+            except Exception as exc:  # noqa: BLE001 - 单路失败降级，不拖垮检索
+                self.vector_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+                log.warning("向量召回失败，本次跳过该路: %s", self.vector_error)
+                out["vector"] = []
 
         if "graph" in routes:
-            # 种子只从**最精确**的一路取。踩过的坑：把弱向量召回也当种子，
-            # 图扩展会沿"clamp 被 6 个模块调用"这种公共边扩散，把整个仓库拖进来。
-            seed_symbols: list[str] = []
-            # 只认符号路：图导航必须有"精确锚点"，用弱向量当种子会沿公共边扩散到全仓
-            for cid, _s, _r in out.get("symbol", [])[:4]:
-                row = self.store.chunks_by_ids([cid]).get(cid)
-                if row:
-                    seed_symbols.append(row["symbol_id"])
-            seed_symbols = list(dict.fromkeys(seed_symbols))
-            out["graph"] = self.graph_route.search(seed_symbols, k=k_each)
+            # 种子只从最精确的一路取。把弱向量召回当种子，图扩展会沿公共边扩散到全仓。
+            seeds: list[str] = []
+            top_symbols = out.get("symbol", [])[:4]
+            if top_symbols:
+                rows = self.store.chunks_by_ids([cid for cid, _s, _r in top_symbols])
+                for cid, _s, _r in top_symbols:
+                    row = rows.get(cid)
+                    if row:
+                        seeds.append(row["symbol_id"])
+            seeds = list(dict.fromkeys(seeds))
+            out["graph"] = self.graph_route.search(seeds, k=k_each)
         return out
 
     # ---------------- 搜索 ----------------
     def search(self, query: str, k: int = 12, routes: tuple[str, ...] = DEFAULT_ROUTES,
                rerank: bool = True, llm=None) -> list[Evidence]:
+        if k <= 0:
+            return []
         cands = self.candidates(query, routes=routes)
         fused = rrf({r: [(c, s) for c, s, _ in v] for r, v in cands.items() if v})
         if not fused:
             return []
 
         reasons: dict[str, str] = {}
-        for route, items in cands.items():
+        for _route, items in cands.items():
             for cid, _s, why in items:
                 if why:
                     reasons.setdefault(cid, why)
 
         rows = self.store.chunks_by_ids([c for c, _, _ in fused[: max(k * 4, 40)]])
         labels = self.store.symbol_labels([r["symbol_id"] for r in rows.values()])
-        seed_files = {r["file"] for r in rows.values() if r["file"].endswith(".py")}
+        seed_files = {r["file"] for r in rows.values() if is_source_file(r["file"])}
 
         evs: list[Evidence] = []
         for cid, rrf_score, hit_routes in fused:
@@ -125,8 +143,7 @@ class Retriever:
             )
             if rerank:
                 ev.score, why = heuristic_rerank(
-                    ev, query, rrf_score, seed_files,
-                    is_test_file=row["file"].split("/")[-1].startswith("test_") or "/test" in row["file"],
+                    ev, query, rrf_score, seed_files, is_test_file=is_test_path(row["file"]),
                 )
                 ev.score += coverage_bonus(hit_routes)
                 ev.reason = "; ".join(filter(None, [ev.reason, *why]))
@@ -138,41 +155,51 @@ class Retriever:
         return evs[:k]
 
     # ---------------- 文件级定位 ----------------
-    def locate(self, query: str, top_files: int = 5, routes: tuple[str, ...] = DEFAULT_ROUTES) -> list[FileHit]:
-        """文件级定位。
-
-        测试文件默认**降级为上下文**而不是改动目标：失败测试告诉你"期望什么"，
-        但不该是你要改的那个文件。除非用户明确要求改测试。
-        """
-        evs = self.search(query, k=24, routes=routes)
-        from .rerank import _TEST_HINT
-
-        wants_test_change = bool(_TEST_HINT.search(query))
+    def files_from_evidence(self, evs: list[Evidence], query: str,
+                            top_files: int = 5) -> list[FileHit]:
+        """把已召回的 Evidence 聚合为文件级候选，不再重复跑一次检索。"""
+        wants_test = wants_test_change(query)
         agg: dict[str, FileHit] = {}
         for e in evs:
-            name = e.file.rsplit("/", 1)[-1]
-            is_test = name.startswith("test_") or name.endswith("_test.py") or "/tests/" in f"/{e.file}"
-            weight = 1.0 if (wants_test_change or not is_test) else 0.55
+            is_test = is_test_path(e.file)
+            weight = 1.0 if (wants_test or not is_test) else 0.55
             hit = agg.get(e.file)
             if hit is None:
                 agg[e.file] = FileHit(file=e.file, score=e.score * weight,
-                                      routes=list(e.extra.get("routes", [])), symbols=[e.label])
+                                      routes=list(e.extra.get("routes", [])), symbols=[e.label],
+                                      tokens=int(e.tokens * weight))
             else:
                 hit.score += e.score * 0.5 * weight       # 同文件多条命中累加，但不线性放大
                 hit.symbols.append(e.label)
                 hit.routes += e.extra.get("routes", [])
-        files = sorted(agg.values(), key=lambda h: -h.score)[:top_files]
+                hit.tokens += int(e.tokens * weight)
+        files = sorted(agg.values(), key=lambda h: -h.score)[:max(0, top_files)]
         for f in files:
             f.routes = list(dict.fromkeys(f.routes))
             f.symbols = list(dict.fromkeys(f.symbols))
         return files
 
+    def locate(self, query: str, top_files: int = 5, routes: tuple[str, ...] = DEFAULT_ROUTES,
+               rerank: bool = True, llm=None) -> list[FileHit]:
+        """文件级定位。
+
+        测试文件默认作为上下文而不是改动目标：失败测试告诉你期望什么，
+        通常不是要改的那个文件。用户明确要求改测试时才改变权重。
+        """
+        evs = self.search(query, k=24, routes=routes, rerank=rerank, llm=llm)
+        return self.files_from_evidence(evs, query, top_files=top_files)
+
     # ---------------- 上下文 ----------------
-    def context(self, query: str, budget: int | None = None, k: int = 12,
-                routes: tuple[str, ...] = DEFAULT_ROUTES) -> tuple[str, list[Evidence]]:
-        evs = self.search(query, k=k, routes=routes)
+    def context_from_evidence(self, evs: list[Evidence],
+                              budget: int | None = None) -> tuple[str, list[Evidence]]:
         files = list(dict.fromkeys(e.file for e in evs))[:6]
         map_block = self.packer.render_map_block(files)
         body, used = self.packer.pack(evs, budget)
         text = f"{map_block}\n\n<body>\n{body}\n</body>" if map_block else f"<body>\n{body}\n</body>"
         return text, used
+
+    def context(self, query: str, budget: int | None = None, k: int = 12,
+                routes: tuple[str, ...] = DEFAULT_ROUTES, rerank: bool = True,
+                llm=None) -> tuple[str, list[Evidence]]:
+        evs = self.search(query, k=k, routes=routes, rerank=rerank, llm=llm)
+        return self.context_from_evidence(evs, budget)

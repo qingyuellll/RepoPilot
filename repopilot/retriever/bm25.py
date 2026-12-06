@@ -27,11 +27,14 @@ class BM25Index:
             df.update(toks.keys())
         self.df = df
         self.n = len(self.ids)
-        self.avgdl = (sum(self.lengths) / self.n) if self.n else 0.0
+        # 全空文档时 avgdl 为 0，公式会除零；用 1.0 兜底且不改变打分序。
+        self.avgdl = (sum(self.lengths) / self.n) if self.n else 1.0
+        if self.avgdl <= 0:
+            self.avgdl = 1.0
 
     def search(self, query: str, k: int = 20) -> list[tuple[str, float]]:
         q = tokenize(query)
-        if not q or not self.n:
+        if not q or not self.n or k <= 0:
             return []
         scores: list[tuple[str, float]] = []
         for i, toks in enumerate(self.docs):

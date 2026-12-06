@@ -51,8 +51,9 @@ def test_tool_registry_and_stage_routing():
     act_tools = select_tools("act")
     assert "write" not in {t.level for t in locate_tools}, "写操作不该出现在 locate 阶段"
     assert {t.name for t in locate_tools} >= {"search_repo", "read_range", "grep_symbol"}
-    assert any(t.level == "write" for t in act_tools)
-    assert "apply_patch" in {t.name for t in act_tools}
+    assert not any(t.level == "write" for t in act_tools), "act 只读，写工具必须在 apply 节点"
+    apply_tools = select_tools("apply")
+    assert {t.name for t in apply_tools} >= {"apply_patch", "create_file", "skill_apply_patch"}
 
 
 def test_aci_clip_keeps_head_and_tail():

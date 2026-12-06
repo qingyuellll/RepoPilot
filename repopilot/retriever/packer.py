@@ -20,7 +20,9 @@ class ContextPacker:
         self.pack_budget = pack_budget
 
     def signature_map(self, files: list[str], budget: int | None = None) -> str:
-        budget = budget or self.map_budget
+        budget = self.map_budget if budget is None else max(0, budget)
+        if budget == 0:
+            return ""
         lines: list[str] = []
         used = 0
         for f in files:
@@ -42,23 +44,27 @@ class ContextPacker:
         return "\n".join(lines)
 
     def pack(self, evidence: list[Evidence], budget: int | None = None) -> tuple[str, list[Evidence]]:
-        budget = budget or self.pack_budget
+        budget = self.pack_budget if budget is None else max(0, budget)
+        if budget == 0:
+            return "", []
         parts: list[str] = []
         used: list[Evidence] = []
         spent = 0
         for ev in evidence:
             header = f"### {ev.file}:{ev.start}-{ev.end}  [{ev.label}]  (route={ev.route})"
             body = ev.text or ""
-            cost = est_tokens(header + body)
+            clipped = clip(body, 4000)
+            cost = est_tokens(header + clipped)
             if spent + cost > budget:
                 # 预算不够给全文，给首行签名（信息密度最高的一行）
                 first = body.splitlines()[0] if body else ""
                 stub = f"{header}\n    {first[:160]}\n    ⋮...(已截断，可用 read_range 取全文)"
-                if spent + est_tokens(stub) <= budget:
+                stub_cost = est_tokens(stub)
+                if spent + stub_cost <= budget:
                     parts.append(stub)
-                    spent += est_tokens(stub)
+                    spent += stub_cost
                 continue
-            parts.append(f"{header}\n{clip(body, 4000)}")
+            parts.append(f"{header}\n{clipped}")
             used.append(ev)
             spent += cost
         return "\n\n".join(parts), used

@@ -16,6 +16,8 @@ RUN_WAITING = "waiting_approval"
 RUN_OK = "ok"
 RUN_FAILED = "failed"
 RUN_NO_CHANGE = "no_change"
+RUN_GAVE_UP = "gave_up"
 RUN_UNAVAILABLE_LLM = "unavailable_llm"
 
-TERMINAL_STATUSES = frozenset({RUN_OK, RUN_FAILED, RUN_NO_CHANGE, RUN_UNAVAILABLE_LLM})
+TERMINAL_STATUSES = frozenset({RUN_OK, RUN_FAILED, RUN_NO_CHANGE, RUN_GAVE_UP,
+                               RUN_UNAVAILABLE_LLM})

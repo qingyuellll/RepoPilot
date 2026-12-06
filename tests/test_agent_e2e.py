@@ -13,9 +13,32 @@ from repopilot.trace import read_trace
 
 ISSUE = "test_discount_100_at_20 失败：apply_discount(100, 20) 返回 1980.0，期望 80.0"
 
+# 演示仓库真实的修复：rate 是百分数，需要先除以 RATE_SCALE。
+CALC_FIX = (
+    "--- a/pkg/calc.py\n"
+    "+++ b/pkg/calc.py\n"
+    "@@ -6,4 +6,4 @@\n"
+    " def apply_discount(price: float, rate: float) -> float:\n"
+    '     """按百分比打折。rate=20 表示减价 20%。"""\n'
+    "-    return price - price * rate\n"
+    "+    return price - price * rate / RATE_SCALE\n"
+    " \n"
+)
+
+
+def _patch_llm() -> ScriptedLLM:
+    """先读目标文件，再按 act 提示里的"## 进度"返回能通过测试的补丁。"""
+    llm = ScriptedLLM({
+        "## 已观察到的结果\n(尚无)": json.dumps(
+            {"tool": "read_range", "args": {"path": "pkg/calc.py", "start": 1, "end": 16}}),
+        "## 进度": json.dumps({"patch": CALC_FIX}),
+    })
+    llm.produces_patches = True
+    return llm
+
 
 def test_runner_end_to_end(built_index):
-    runner = AgentRunner(built_index, llm=ScriptedLLM())
+    runner = AgentRunner(built_index, llm=_patch_llm())
     run_id, final = runner.run(ISSUE, "tests/test_calc.py", run_id="testrun01")
 
     assert final["stage"] == "finalize"
@@ -38,7 +61,7 @@ def test_runner_end_to_end(built_index):
 
 def test_worktree_isolation(built_index):
     """Agent 只能在 worktree 里改，仓库工作区必须保持干净。"""
-    runner = AgentRunner(built_index, llm=ScriptedLLM())
+    runner = AgentRunner(built_index, llm=_patch_llm())
     before = (built_index.repo_root / "pkg" / "calc.py").read_text(encoding="utf-8")
     runner.run(ISSUE, "tests/test_calc.py", run_id="testrun02")
     after = (built_index.repo_root / "pkg" / "calc.py").read_text(encoding="utf-8")
@@ -75,7 +98,7 @@ def test_checkpoint_enables_resume(built_index):
     s = built_index
     s.require_approval = True
     try:
-        runner = AgentRunner(s, llm=ScriptedLLM())
+        runner = AgentRunner(s, llm=_patch_llm())
         run_id, final = runner.run(ISSUE, "tests/test_calc.py", run_id="testrun05")
         row = runner.store.get_run(run_id)
         assert row["status"] == "waiting_approval", row["status"]

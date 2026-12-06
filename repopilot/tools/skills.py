@@ -36,12 +36,9 @@ def skill_reproduce_bug(ctx: ToolContext, target: str = "tests/") -> str:
     return out + "\n\n[failure_signals]\n" + "\n".join(lines)
 
 
-def skill_apply_and_verify(ctx: ToolContext, patch: str, target: str = "tests/") -> str:
-    """打补丁 + 立刻验证，一次调用替代"apply 再 run_test"两轮往返。"""
-    applied = impl.apply_patch(ctx, patch)
-    if not applied.startswith("[applied]"):
-        return applied
-    return applied + "\n\n" + impl.run_test(ctx, target)
+def skill_apply_patch(ctx: ToolContext, patch: str) -> str:
+    """只负责落盘。验证由 verify 节点统一执行，避免写工具绕过审批或重复跑测试。"""
+    return impl.apply_patch(ctx, patch)
 
 
 SKILLS: list[Tool] = [
@@ -49,9 +46,9 @@ SKILLS: list[Tool] = [
          READ, ("locate", "plan"), {"query": "issue 文本或关键标识符"}, skill_locate_issue, max_chars=6000),
     Tool("skill_reproduce_bug", "组合技能：跑失败测试并抽取断言差异，作为 Reflexion 的硬信号",
          EXEC, ("locate", "act", "reflect"), {"target?": "pytest 目标"}, skill_reproduce_bug, max_chars=5000),
-    Tool("skill_apply_and_verify", "组合技能：应用补丁后立即跑测试，省掉一轮工具往返",
-         WRITE, ("act", "verify"), {"patch": "unified diff", "target?": "pytest 目标"},
-         skill_apply_and_verify, max_chars=5000),
+    Tool("skill_apply_patch", "技能：应用 unified diff（仅在审批通过后的 apply 节点执行）",
+         WRITE, ("apply",), {"patch": "unified diff"},
+         skill_apply_patch, max_chars=5000),
 ]
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 from pathlib import Path
 
 PALETTE = ["#85B7EB", "#5DCAA5", "#FAC775", "#F0997B", "#AFA9EC", "#97C459"]
@@ -49,7 +50,10 @@ def table_md(headers: list[str], rows: list[list[str]]) -> str:
 
 def write_report(out_dir: Path, payload: dict) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "latest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    target = out_dir / "latest.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)          # 原子替换：并发读取不会看到半截 JSON
 
     md: list[str] = ["# RepoPilot 评测报告", "",
                      f"- 数据集：`{payload.get('dataset')}`，用例数：{payload.get('cases')}",

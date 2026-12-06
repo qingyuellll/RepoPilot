@@ -15,8 +15,11 @@ from pathlib import Path
 from ..config import Settings
 from ..indexer.builder import IndexBuilder
 from ..indexer.store import Store
+from ..logging import get_logger
 from ..retriever.api import Retriever
 from .metrics import CaseResult, aggregate
+
+log = get_logger("repopilot.eval")
 
 
 def load_dataset(path: Path | str) -> list[dict]:
@@ -24,10 +27,19 @@ def load_dataset(path: Path | str) -> list[dict]:
     if not p.exists():
         return []
     cases = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for no, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
         line = line.strip()
-        if line:
-            cases.append(json.loads(line))
+        if not line or line.startswith("#"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            log.warning("数据集第 %s 行不是合法 JSON，已跳过：%s", no, exc)
+            continue
+        if isinstance(row, dict) and str(row.get("issue", "")).strip():
+            cases.append(row)
+        else:
+            log.warning("数据集第 %s 行缺少 issue 字段，已跳过", no)
     return cases
 
 
@@ -36,21 +48,24 @@ def eval_retrieval(settings: Settings, cases: list[dict],
                    rerank: bool = True, k: int = 8, tracer=None) -> dict:
     """只跑定位链路：不需要 LLM、不需要沙箱，秒级出结果。这是主指标。"""
     store = Store(settings.db_path)
-    IndexBuilder(settings, store).ensure_index()
-    rt = Retriever(settings, store, tracer=tracer)
-    results: list[CaseResult] = []
-    for case in cases:
-        t0 = time.time()
-        hits = rt.locate(case["issue"], top_files=k, routes=routes)
-        results.append(CaseResult(
-            case_id=case.get("id", "?"),
-            predicted=[h.file for h in hits],
-            gold=case.get("gold_files", []),
-            tokens=case.get("_tokens", 0),
-            duration_ms=(time.time() - t0) * 1000,
-            detail={"routes": list(routes), "rerank": rerank},
-        ))
-    return aggregate(results)
+    try:
+        IndexBuilder(settings, store).ensure_index()
+        rt = Retriever(settings, store, tracer=tracer)
+        results: list[CaseResult] = []
+        for case in cases:
+            t0 = time.time()
+            hits = rt.locate(case["issue"], top_files=k, routes=routes, rerank=rerank)
+            results.append(CaseResult(
+                case_id=case.get("id", "?"),
+                predicted=[h.file for h in hits],
+                gold=case.get("gold_files", []),
+                tokens=sum(int(h.tokens) for h in hits),
+                duration_ms=(time.time() - t0) * 1000,
+                detail={"routes": list(routes), "rerank": rerank},
+            ))
+        return aggregate(results)
+    finally:
+        store.close()
 
 
 def eval_strategy(settings: Settings, cases: list[dict], strategy: str,
@@ -60,7 +75,8 @@ def eval_strategy(settings: Settings, cases: list[dict], strategy: str,
 
     runner = AgentRunner(settings)
     results: list[CaseResult] = []
-    for case in cases[: limit or len(cases)]:
+    selected = cases[: max(1, limit)] if limit else cases
+    for case in selected:
         t0 = time.time()
         try:
             _, final = runner.run(case["issue"], case.get("test_cmd", "tests/"),
@@ -88,7 +104,7 @@ def eval_tool_routing(settings: Settings) -> dict:
     all_tools = list(TOOLS.values())
     all_cost = est_tokens(json.dumps(schema_list(all_tools), ensure_ascii=False))
     rows = {}
-    for stage in ("locate", "plan", "act", "verify", "reflect"):
+    for stage in ("locate", "plan", "act", "apply", "verify", "reflect"):
         picked = select_tools(stage)
         cost = est_tokens(json.dumps(schema_list(picked), ensure_ascii=False))
         rows[stage] = {"tools": len(picked), "tokens": cost,

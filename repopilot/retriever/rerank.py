@@ -14,6 +14,11 @@ from .base import Evidence
 _TEST_HINT = re.compile(r"(写|添加|新增|补充)[^\n]{0,4}(测试|用例)|测试文件|test file|add a test", re.I)
 
 
+def wants_test_change(query: str) -> bool:
+    """用户是否明确要求动测试文件。检索与文件定位共用同一判定。"""
+    return bool(_TEST_HINT.search(query))
+
+
 def _overlap(a: set[str], b: set[str]) -> float:
     if not a or not b:
         return 0.0
@@ -37,7 +42,7 @@ def heuristic_rerank(ev: Evidence, query: str, rrf_score: float, seed_files: set
         reasons.append("与高置信文件同文件")
 
     if is_test_file:
-        if _TEST_HINT.search(query):
+        if wants_test_change(query):
             score += 0.4
             reasons.append("query 涉及测试，测试文件加分")
         else:
@@ -49,7 +54,7 @@ def heuristic_rerank(ev: Evidence, query: str, rrf_score: float, seed_files: set
         score += min(doc_ov, 0.5) * 2.0
         reasons.append(f"正文重合 {doc_ov:.2f}")
 
-    if ev.route == "graph":
+    if "graph" in ev.route.split("+"):
         score += 0.3
         reasons.append("来自图扩展（影响面）")
 

@@ -3,8 +3,46 @@ from __future__ import annotations
 
 import time
 
+from repopilot.config import Settings
 from repopilot.indexer.builder import IndexBuilder
 from repopilot.indexer.graph import CodeGraph
+from repopilot.indexer.parser import _parse_python_regex
+from repopilot.indexer.store import Store
+
+
+def test_regex_parser_covers_multiline_signature_body():
+    """多行签名的右括号在行首时，函数体仍然属于该符号。"""
+    text = (
+        "def parse(\n"
+        "    value: str,\n"
+        ") -> dict:\n"
+        "    if not value:\n"
+        "        return {}\n"
+        '    return {"value": value}\n'
+        "\n"
+        "CONSTANT = 1\n"
+    )
+    pf = _parse_python_regex(text, "sample.py")
+    sym = next(s for s in pf.symbols if s.name == "parse")
+    assert (sym.start, sym.end) == (1, 6), (sym.start, sym.end)
+
+
+def test_module_level_code_has_chunks(tmp_path):
+    """模块级常量与顶层语句必须进入索引；它们不在任何符号范围内。"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "mod.py").write_text(
+        "VALUE = 1\n\n\ndef read_value():\n    return VALUE\n", encoding="utf-8")
+    settings = Settings.load(repo, tmp_path / "data")
+    rep = IndexBuilder(settings).full_rebuild()
+    assert rep.symbols >= 1
+    store = Store(settings.db_path)
+    try:
+        chunks = store.chunks_by_file("mod.py")
+    finally:
+        store.close()
+    texts = [row["text"] for row in chunks]
+    assert any("VALUE = 1" in text for text in texts), chunks
 
 
 def test_symbols_extracted(built_index, store):

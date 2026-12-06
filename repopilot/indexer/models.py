@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 
+from ..textutil import est_tokens
+
 
 def short_id(*parts: str) -> str:
     h = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
@@ -69,6 +71,5 @@ class ParsedFile:
 
 
 def estimate_tokens(text: str) -> int:
-    """粗估 token：中文按 1 字 ≈ 1 token，英文按 4 字符 ≈ 1 token。"""
-    cn = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    return cn + max(1, (len(text) - cn) // 4)
+    """统一使用 textutil.est_tokens，避免索引与上下文打包的口径不一致。"""
+    return est_tokens(text)

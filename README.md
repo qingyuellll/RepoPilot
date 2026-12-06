@@ -1,6 +1,6 @@
 # RepoPilot
 
-> 仓库级代码维护 Agent：给一个 issue 和一个 Python 仓库，产出**测试能通过**的最小补丁，
+> 仓库级代码维护 Agent：给一个 issue 和一个仓库（Python / Java / C / Go），产出**测试能通过**的最小补丁，
 > 并附带改动理由与影响面说明。
 
 卖点不是"更会写代码"，而是 **更会找对地方，并证明自己没错**：
@@ -26,7 +26,7 @@ repopilot/
 ├── retriever/      # 四路召回 + RRF + 重排 + Aider 式签名地图打包
 ├── tools/          # 13 个原子工具 + 3 个组合技能，三级权限 + stage 路由 + ACI 输出
 ├── sandbox/        # DockerSandbox(无网/只读/三限) / WorktreeSandbox(兜底)
-├── agent/          # LangGraph 六节点 + SqliteSaver + interrupt_before=["act"]
+├── agent/          # LangGraph 七节点 + SqliteSaver + interrupt_before=["apply"]
 ├── memory/         # MemoryBank(衰减) + Mem0Lite(事实)
 ├── api/            # FastAPI + SSE
 ├── eval/           # 消融 + 指标 + SVG 报告
@@ -37,10 +37,20 @@ web/                # Next.js 三页面：任务 / 轨迹回放 / 评测看板
 ### 一次任务的链路
 
 ```
-issue → locate(四路召回+SBFL) → plan(ReWOO DAG) → act(ReAct 工具循环)
-      → verify(沙箱跑测试) ──绿──→ finalize(输出补丁+理由)
-                          └─红──→ reflect(只吃测试日志) → 回 act（≤2 轮）
+issue → locate(四路召回+SBFL) → plan(ReWOO DAG) → act(ReAct 只读探索并"提出"动作)
+      → apply(唯一写节点，审批闸在这里) → verify(沙箱跑测试)
+          ├─绿→ finalize(输出补丁+理由)
+          └─红→ reflect(只吃测试日志) → 回 act（≤2 轮）
 ```
+
+`act` 永远不碰文件系统写接口；模型产出的补丁先进入 `pending_action`，
+人工审批通过后由 `apply` 统一落盘。多 Agent 模式同样遵守这条边界。
+
+多 Agent 模式把同一条链路拆成 Supervisor 与四个专家：locator 定位、planner 规划、
+coder 编码、reviewer 验证。coder 再按语言分派：每种语言一个语言子 agent，
+每个计划步骤再交给一个独立的步骤子 agent。子 agent 各自持有语言约定与工具子集，
+只通过共享黑板传递计划、观察与结论；所有写操作汇总到 `pending_actions`，
+由 `apply` 按顺序落盘，审批闸保持不变。
 
 ### 六条关键决策（都来自竞品调研，不是拍脑袋）
 
@@ -91,6 +101,20 @@ cd web && npm install && npm run dev     # http://localhost:3000
 要真正修代码，配 `.env` 里的 `REPOPILOT_LLM_API_KEY`（或 `OPENAI_API_KEY`），
 并把 `REPOPILOT_EMBED_PROVIDER=openai` 以获得更好的语义召回。
 
+### 配置与信任边界
+
+RepoPilot 会读取**用户级**配置文件，默认**不读目标仓库里的 `.env`**——仓库内容是不可信输入，
+一个恶意仓库可以借此覆盖 `REPOPILOT_SANDBOX=subprocess` 或把 API 地址指向别处。可信配置来源：
+
+1. 环境变量；
+2. `REPOPILOT_ENV_FILE` 显式指定的文件；
+3. `~/.config/repopilot/.env`（Windows: `%APPDATA%/repopilot/.env`）；
+4. 仅当显式加 `--trust-repo-env` 或 `REPOPILOT_TRUST_REPO_ENV=1` 时，才读取目标仓库的 `.env`。
+
+服务端如设置 `REPOPILOT_API_TOKEN`，所有 `/api` 请求都必须带
+`X-RepoPilot-Token`（SSE 用 `?token=`，因为 EventSource 不能设置请求头）。
+前端对应配置 `NEXT_PUBLIC_REPOPILOT_TOKEN`。
+
 ---
 
 ## 三、命令行
@@ -100,7 +124,7 @@ cd web && npm install && npm run dev     # http://localhost:3000
 | `index [--full]` | 建索引；默认增量（按文件 sha1 diff） |
 | `verify` | `index_version` 一致性校验（工作区 vs 索引） |
 | `index-serve [--once]` | **独立进程**常驻：增量 + 定时全量 + 心跳 |
-| `ask "<issue>" --test ...` | 跑一次完整任务 |
+| `ask "<issue>" --test ...` | 跑一次完整任务；失败返回退出码 1 |
 | `serve --port 8000` | HTTP + SSE |
 | `eval --modes retrieval,tool,strategy` | 一键消融 + 出报告 |
 | `traces [trace_id]` | 列出 / 回放 span 树 |
@@ -116,10 +140,14 @@ cd web && npm install && npm run dev     # http://localhost:3000
 | POST | `/api/runs` | 创建任务（后台线程执行） |
 | GET | `/api/runs/{id}` / `/api/runs` | 单次 / 列表 |
 | GET | `/api/runs/{id}/events?since=N` | **SSE 事件流**（断线用 Last-Event-ID 续） |
-| POST | `/api/runs/{id}/approve` | 审批后从 checkpoint 恢复 |
+| POST | `/api/runs/{id}/approve` | 仅 `waiting_approval` 可审批；从 checkpoint 恢复 |
 | GET | `/api/traces` / `/api/traces/{tid}` | trace 列表 / span 树回放 |
 | GET | `/api/memory` | 情节 + 事实记忆 |
-| GET/POST | `/api/eval/latest` `/api/eval/run` | 评测结果 / 触发消融 |
+| GET/POST | `/api/eval/latest` `/api/eval/run` | 评测结果 / 触发消融（同一时间只允许一个评测） |
+
+`POST /api/runs` 只接受服务端生成的 run UUID；`test_cmd` 接受 worktree 内相对路径、用例标识符或完整测试命令；
+`dataset` 必须位于 `data_dir` 或仓库根目录内。并发 run 数超过
+`REPOPILOT_MAX_CONCURRENT_RUNS` 时返回 429。
 
 ## 五、评测：四个可写进简历的数字
 
@@ -149,11 +177,14 @@ cd web && npm install && npm run dev     # http://localhost:3000
 | 向量 | OpenAI embeddings | HashEmbedder | 语义召回质量（链路不断） |
 | 模型 | ChatOpenAI | ScriptedLLM | 不会真的改代码，但定位与验证链路可跑 |
 | 沙箱 | Docker（无网/只读/三限） | subprocess（需显式 `REPOPILOT_SANDBOX=subprocess`） | 隔离强度（无网络/资源限制） |
-| 图 | Neo4j | SQLite 边 + 内存 BFS | 超大规模查询性能 |
+| 图 | Neo4j（必须显式配置 URI/用户/口令） | SQLite 边 + 内存 BFS | 超大规模查询性能 |
+
+Neo4j 同步按仓库隔离，只替换本仓库的节点；没有默认口令，也不会清空整个数据库。
 
 ## 七、已知限制
 
-- 只支持 Python（多语言 = 多套 AST + 多套测试运行器，MVP 不做）
+- 内置语言为 Python / Java / C / Go；新增语言需要在 `languages.py` 登记并补解析器
+- 测试运行器内置 pytest / Maven / Gradle / go test / CTest / Make；其他构建系统用 `REPOPILOT_TEST_CMD` 或 `--test` 传完整命令
 - Docker 镜像里没有项目依赖，需要换成项目自己的 CI 镜像才能跑真实测试
 - 增量索引按文件 sha1 全量重解析该文件，函数级增量（只重算变化的符号）还没做
 - `pass@1` 需要真实模型；离线模式只验证链路

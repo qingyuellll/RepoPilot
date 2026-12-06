@@ -20,6 +20,7 @@ def demo_settings(tmp_path_factory) -> Settings:
     make_demo(["--out", str(repo)])
     s = Settings.load(repo, base / "data")
     s.sandbox = "subprocess"        # 单测不依赖 Docker daemon
+    s.allow_unsafe_subprocess = True
     s.index_watch_interval = 0.2
     return s
 

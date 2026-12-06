@@ -1,22 +1,32 @@
 """向量化：可插拔（离线确定性 hash / OpenAI 兼容接口）。
 
-为什么要一个 hash embedder：项目必须在没有 API Key、没有网络的机器上跑通全链路，
+为什么有 hash embedder：项目必须在没有 API Key、没有网络的机器上跑通全链路，
 否则"评测 harness 一键跑消融"永远只是纸面功能。hash embedder 不聪明，但确定性、可复现。
+
+审计修复点：
+1. 每个 embedder 都暴露 `signature`。索引版本和向量库都以它为准，
+   换模型、换维度会触发重建，而不是把新旧向量混在一个矩阵里做点积。
+2. OpenAI 客户端复用同一个 httpx.Client，避免每次调用重建连接池。
+3. 配置要求 openai 但没有 Key 时明确告警，并降级到 hash。
+4. `cosine_topk` 校验矩阵维度，形状不一致直接报出可定位的错误。
 """
 from __future__ import annotations
 
 import hashlib
-import math
 from typing import Protocol
 
 import numpy as np
 
+from ..logging import get_logger
 from ..textutil import tokenize
+
+log = get_logger("repopilot.embed")
 
 
 class Embedder(Protocol):
     dim: int
     name: str
+    signature: str
 
     def embed(self, texts: list[str]) -> np.ndarray: ...
 
@@ -27,6 +37,7 @@ class HashEmbedder:
     def __init__(self, dim: int = 256) -> None:
         self.dim = dim
         self.name = f"hash-{dim}"
+        self.signature = self.name
 
     def _one(self, text: str) -> np.ndarray:
         vec = np.zeros(self.dim, dtype=np.float32)
@@ -57,43 +68,78 @@ class OpenAIEmbedder:
         self.model = model
         self.api_key = api_key
         self.base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
-        self.batch = batch
+        self.batch = max(1, min(int(batch), 256))
         self.name = model
         self.dim = 1536
+        self._client = None
+
+    @property
+    def signature(self) -> str:
+        return f"openai:{self.model}:{self.dim}"
+
+    def _client_or_create(self):
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.Client(timeout=60.0, follow_redirects=False)
+        return self._client
 
     def embed(self, texts: list[str]) -> np.ndarray:
-        import httpx
-
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        client = self._client_or_create()
         out: list[list[float]] = []
-        with httpx.Client(timeout=60) as client:
-            for i in range(0, len(texts), self.batch):
-                chunk = texts[i:i + self.batch]
+        for i in range(0, len(texts), self.batch):
+            chunk = texts[i:i + self.batch]
+            try:
                 r = client.post(
                     f"{self.base_url}/embeddings",
                     headers={"Authorization": f"Bearer {self.api_key}"},
                     json={"model": self.model, "input": chunk},
                 )
-                r.raise_for_status()
-                out.extend(d["embedding"] for d in r.json()["data"])
+            except Exception as exc:  # noqa: BLE001 - 统一转成带上下文的可读错误
+                raise RuntimeError(f"embedding 请求失败: {type(exc).__name__}") from exc
+            if r.status_code >= 400:
+                detail = r.text[:200].replace("\n", " ")
+                raise RuntimeError(f"embedding 接口返回 {r.status_code}: {detail}")
+            data = r.json().get("data")
+            if not isinstance(data, list) or len(data) != len(chunk):
+                raise RuntimeError(
+                    f"embedding 返回条数不匹配: 期望 {len(chunk)}，实际 {len(data) if isinstance(data, list) else '非列表'}")
+            out.extend(d["embedding"] for d in data)
         arr = np.array(out, dtype=np.float32)
-        if arr.size and arr.shape[0]:
-            self.dim = arr.shape[1]
+        if arr.size and arr.ndim == 2 and arr.shape[0]:
+            self.dim = int(arr.shape[1])
             arr = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-9)
         return arr
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
 
 def get_embedder(provider: str, dim: int = 256, model: str = "", api_key: str | None = None,
                  base_url: str | None = None) -> Embedder:
-    if provider == "openai" and api_key:
-        return OpenAIEmbedder(model or "text-embedding-3-small", api_key, base_url)
+    if provider == "openai":
+        if api_key:
+            return OpenAIEmbedder(model or "text-embedding-3-small", api_key, base_url)
+        log.warning("REPOPILOT_EMBED_PROVIDER=openai 但未提供 API Key，降级为离线 hash 向量")
     return HashEmbedder(dim)
 
 
 def cosine_topk(query: np.ndarray, ids: list[str], mat: np.ndarray, k: int) -> list[tuple[str, float]]:
     if mat.size == 0 or not ids:
         return []
+    if mat.ndim != 2:
+        raise ValueError(f"向量矩阵应为二维，实际 {mat.ndim} 维")
+    if query.ndim != 1 or query.shape[0] != mat.shape[1]:
+        raise ValueError(
+            f"查询向量维度 {query.shape} 与库内向量维度 {mat.shape} 不一致，请重建索引")
+    if len(ids) != mat.shape[0]:
+        raise ValueError(f"chunk 数量 {len(ids)} 与向量行数 {mat.shape[0]} 不一致，索引损坏")
     sims = mat @ query
-    k = min(k, len(ids))
+    k = max(1, min(int(k), len(ids)))
     idx = np.argpartition(-sims, k - 1)[:k]
     idx = idx[np.argsort(-sims[idx])]
     return [(ids[i], float(sims[i])) for i in idx]

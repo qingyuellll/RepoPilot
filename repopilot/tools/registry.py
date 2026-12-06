@@ -13,8 +13,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..constants import TOOL_ERROR
+from ..logging import get_logger
 
 READ, WRITE, EXEC = "read", "write", "exec"
+log = get_logger("repopilot.tools.registry")
+
+_INT_PARAMS = frozenset({"start", "end", "depth", "n", "timeout", "limit", "max_chars"})
 
 
 @dataclass(slots=True)
@@ -28,6 +32,7 @@ class ToolContext:
     worktree: Path | None = None
     state: dict = field(default_factory=dict)
     emit: Any = None          # 可选回调 (type, payload)，工具内部发 warn/信息用
+    run_id: str = ""
 
 
 @dataclass(slots=True)
@@ -44,8 +49,14 @@ class Tool:
         try:
             raw = self.fn(ctx, **kwargs)
         except Exception as exc:  # noqa: BLE001 - 工具报错要回给模型，不能炸掉循环
+            log.warning("工具 %s 执行失败 run=%s: %s: %s",
+                        self.name, getattr(ctx, "run_id", ""), type(exc).__name__, exc)
             return f"{TOOL_ERROR} {self.name}: {type(exc).__name__}: {exc}"
         return aci_clip(raw, self.max_chars)
+
+    @staticmethod
+    def _param_type(name: str) -> str:
+        return "integer" if name.rstrip("?") in _INT_PARAMS else "string"
 
     def schema(self) -> dict:
         return {
@@ -55,7 +66,10 @@ class Tool:
                 "description": self.description,
                 "parameters": {
                     "type": "object",
-                    "properties": {k: {"type": "string", "description": v} for k, v in self.params.items()},
+                    "properties": {
+                        k: {"type": self._param_type(k), "description": v}
+                        for k, v in self.params.items()
+                    },
                     "required": [k for k in self.params if not k.endswith("?")],
                 },
             },
@@ -72,10 +86,6 @@ def aci_clip(text: str, max_chars: int = 4000) -> str:
     marker = f"\n... [截断 {len(text) - max_chars} 字符] ...\n"
     body = clip(text, max_chars - 70, tail=True, marker=marker)
     return body + "\n[HINT] 用 read_range(path, start, end) 精确取局部，不要重读全文。"
-
-
-def number_lines(text: str, start: int = 1) -> str:
-    return "\n".join(f"{i:>5}| {line}" for i, line in enumerate(text.splitlines(), start=start))
 
 
 def _build() -> dict[str, Tool]:
@@ -98,16 +108,17 @@ def _build() -> dict[str, Tool]:
              {}, impl.get_diff),
         Tool("git_log", "查文件最近提交，寻找历史线索（谁改的、改了什么）", READ, ("locate", "act"),
              {"path?": "文件路径，留空看全局", "n?": "条数，默认 5"}, impl.git_log),
-        Tool("sbfl_rank", "频谱故障定位：跑测试并给出最可疑的代码行（有失败测试时最准）", EXEC,
+        Tool("sbfl_rank", "频谱故障定位：跑测试并给出最可疑的代码行（有失败测试时最准，当前支持 pytest）", EXEC,
              ("locate", "act", "reflect"), {"test_target?": "pytest 目标，默认自动"}, impl.sbfl_rank),
-        Tool("apply_patch", "应用 unified diff 补丁（先 --check 再应用）", WRITE, ("act",),
+        Tool("apply_patch", "应用 unified diff 补丁（先 --check 再应用）", WRITE, ("apply",),
              {"patch": "unified diff 文本"}, impl.apply_patch),
-        Tool("create_file", "新建文件（通常用于补一个复现测试）", WRITE, ("act",),
+        Tool("create_file", "新建文件（通常用于补一个复现测试）", WRITE, ("apply",),
              {"path": "路径", "content": "文件内容"}, impl.create_file),
-        Tool("run_test", "在沙箱里跑测试，返回失败用例与关键日志", EXEC, ("verify", "act", "reflect"),
-             {"target?": "pytest 目标，默认 tests/"}, impl.run_test),
-        Tool("run_lint", "跑语法/静态检查（ruff → compileall 降级），作为无测试仓库的判据", EXEC,
-             ("verify", "reflect"), {}, impl.run_lint),
+        Tool("run_test", "在沙箱里跑测试，按构建文件自动选择 pytest/Maven/Gradle/go/CTest/Make", EXEC,
+             ("verify", "reflect"), {"target?": "用例标识符、包/文件路径或完整命令，默认自动"},
+             impl.run_test),
+        Tool("run_lint", "跑编译/静态检查（Maven/Gradle/CMake/Make/go build，Python 用 ruff → compileall）",
+             EXEC, ("verify", "reflect"), {}, impl.run_lint),
     ]
     return {t.name: t for t in specs}
 
@@ -115,8 +126,8 @@ def _build() -> dict[str, Tool]:
 TOOLS: dict[str, Tool] = _build()
 try:                                    # skills = 组合多个 tool 的固定套路
     from . import skills as _skills     # noqa: F401  (import 时注册到 TOOLS)
-except Exception:                        # noqa: BLE001
-    pass
+except Exception as exc:                 # noqa: BLE001 - 技能缺失不阻断核心工具
+    log.warning("skills 加载失败，仅提供基础工具: %s: %s", type(exc).__name__, exc)
 
 
 def select_tools(stage: str, extra: list[str] | None = None) -> list[Tool]:

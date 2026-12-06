@@ -37,7 +37,7 @@ def run_all(settings: Settings, modes: list[str] | None = None, dataset: str | N
             limit: int = 5) -> dict:
     modes = modes or ["retrieval", "tool", "strategy"]
     s = settings
-    tracer = Tracer(s.trace_dir)
+    tracer = Tracer(s.trace_dir, otel_endpoint=s.otel_endpoint)
     ds = Path(dataset) if dataset else _default_dataset(s)
     cases = load_dataset(ds)
     out_dir = s.data_dir / "eval"
@@ -59,7 +59,8 @@ def run_all(settings: Settings, modes: list[str] | None = None, dataset: str | N
             print(f"[eval] retrieval {name:<38} hit@5={ladder[name]['hit@5']:.3f} "
                   f"mrr={ladder[name]['mrr']:.3f}")
         payload["retrieval_ladder"] = ladder
-        payload["rerank_off"] = eval_retrieval(s, cases, routes=LADDERS[-1], rerank=False)
+        payload["rerank_off"] = eval_retrieval(s, cases, routes=LADDERS[-1], rerank=False,
+                                               tracer=tracer)
         print(f"[eval] retrieval rerank=off                hit@5={payload['rerank_off']['hit@5']:.3f}")
 
     if "tool" in modes:

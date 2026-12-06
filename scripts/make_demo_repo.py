@@ -253,12 +253,26 @@ ISSUES = [
 ]
 
 
+def _looks_like_demo(root: Path) -> bool:
+    readme = root / "README.md"
+    try:
+        return readme.is_file() and "RepoPilot 演示" in readme.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="examples/demo_repo")
+    ap.add_argument("--force", action="store_true", help="覆盖非示例目录")
     a = ap.parse_args(argv)
 
     root = Path(a.out).resolve()
+    if root.exists() and any(root.iterdir()) and not _looks_like_demo(root) and not a.force:
+        print(f"[demo] 目标目录非空且不是示例仓库：{root}")
+        print("[demo] 确认要覆盖请加 --force")
+        return 2
+    root.mkdir(parents=True, exist_ok=True)
     for d in ("pkg", "pkg/legacy", "tests"):
         (root / d).mkdir(parents=True, exist_ok=True)
 
@@ -288,11 +302,14 @@ def main(argv: list[str] | None = None) -> int:
         "\n".join(json.dumps(x, ensure_ascii=False) for x in ISSUES) + "\n", encoding="utf-8")
 
     if not (root / ".git").exists():
-        subprocess.run(["git", "init", "-q"], cwd=root, check=False)
-    subprocess.run(["git", "config", "user.email", "demo@repopilot.local"], cwd=root, check=False)
-    subprocess.run(["git", "config", "user.name", "RepoPilot Demo"], cwd=root, check=False)
-    subprocess.run(["git", "add", "-A"], cwd=root, check=False)
-    subprocess.run(["git", "commit", "-qm", "demo: pricing bug"], cwd=root, check=False)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=False, timeout=30)
+    subprocess.run(["git", "config", "user.email", "demo@repopilot.local"],
+                   cwd=root, check=False, timeout=30)
+    subprocess.run(["git", "config", "user.name", "RepoPilot Demo"],
+                   cwd=root, check=False, timeout=30)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=False, timeout=30)
+    subprocess.run(["git", "commit", "-qm", "demo: pricing bug"],
+                   cwd=root, check=False, timeout=60)
 
     print(f"[demo] 已生成: {root}  （{len(files)} 个 py 文件）")
     print(f"[demo] 评测集: {root / 'eval_issues.jsonl'}（{len(ISSUES)} 条）")
