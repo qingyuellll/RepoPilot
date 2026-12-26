@@ -17,8 +17,9 @@ from repopilot.indexer.parser import parse_text, parser_backend
 from repopilot.indexer.store import Store
 from repopilot.languages import (group_paths_by_language, is_source_file, is_test_path,
                                  language_for_path, source_extensions)
-from repopilot.sandbox.base import RunResult, WorktreeSandbox
-from repopilot.tools.testcmd import classify, clean_target, resolve_test_command
+from repopilot.sandbox.base import DockerSandbox, RunResult, WorktreeSandbox
+from repopilot.tools.testcmd import (classify, clean_target, rel_worktree,
+                                     resolve_test_command)
 
 
 # ---------------------------------------------------------------- 语言登记
@@ -353,6 +354,12 @@ def test_classify_runner_results():
     assert classify(go_pass, "go") == "passed"
     go_no_tests = RunResult(0, "no test files", "", kind="")
     assert classify(go_no_tests, "go") == "no_tests"
+    go_mixed = RunResult(0, ("?   demo/llm     [no test files]\n"
+                             "ok  demo/guide  2.66s\n"
+                             "?   demo/util    [no test files]\n"), "", kind="")
+    assert classify(go_mixed, "go") == "passed", "多包输出里存在真实测试结果时不能判成 no_tests"
+    go_cached = RunResult(0, "ok  demo/guide  (cached)\n", "", kind="")
+    assert classify(go_cached, "go") == "passed"
     pytest_skip = RunResult(5, "no tests ran", "", kind="")
     assert classify(pytest_skip, "pytest") == "no_tests"
     missing = RunResult(127, "", "not found", kind="")
@@ -401,6 +408,20 @@ def test_apply_runs_every_language_action_in_shared_base(tmp_path):
 
 
 # ---------------------------------------------------------------- 语言提示
+def test_rel_worktree_labels_build_dir_from_worktree_root(tmp_path):
+    """构建目录标签相对 worktree 根：根目录显示 '.'，子目录显示相对路径。
+
+    worktree 以 run_id 命名，直接取目录名会把运行期哈希当成仓库子目录。
+    """
+    root = tmp_path / "repo"
+    root.mkdir()
+    ctx = SimpleNamespace(sandbox=SimpleNamespace(worktree=root))
+    assert rel_worktree(ctx, root) == "."
+    sub = root / "echo"
+    sub.mkdir()
+    assert rel_worktree(ctx, sub) == "echo"
+
+
 def test_plan_prompt_lists_language_runners():
     from repopilot.agent.prompts import plan_prompt
 
@@ -491,3 +512,33 @@ def test_team_groups_plan_by_language():
     assert [s["file"] for s in by_lang["python"][1]] == ["pkg/app.py"]
     assert by_lang["go"][0] == ["cmd/main.go"]
     assert [s["file"] for s in by_lang["go"][1]] == ["cmd/main.go"]
+
+
+# ---------------------------------------------------------------- 容器环境
+def test_docker_sandbox_gives_jvm_tools_writable_home(tmp_path, monkeypatch):
+    """只读根文件系统下，Gradle 与 Maven 的缓存必须落在可写挂载点。
+
+    JVM 的 user.home 来自 passwd，HOME 环境变量对 Gradle 无效；
+    缺少显式缓存目录时，gradle test 会尝试写 /root/.gradle 并失败。
+    """
+    from repopilot.sandbox import base as sandbox_base
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    settings = Settings.load(str(repo), str(tmp_path / "data"))
+    settings.sandbox = "docker"
+    box = DockerSandbox(settings, "dockerjvm01")
+    seen: dict[str, object] = {}
+
+    def fake_run(args, cwd, env, timeout, search_cwd=True):
+        seen["args"] = list(args)
+        seen["search_cwd"] = search_cwd
+        return RunResult(0, "ok", "")
+
+    monkeypatch.setattr(sandbox_base, "_run_killable", fake_run)
+    box.run(["gradle", "test"])
+    args = seen["args"]
+    assert "GRADLE_USER_HOME=/tmp/repopilot/.gradle" in args
+    assert any(str(a).startswith("MAVEN_OPTS=-Duser.home=/tmp/repopilot") for a in args)
+    assert seen["search_cwd"] is False

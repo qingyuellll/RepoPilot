@@ -74,6 +74,10 @@ _MARKER_RUNNER = {
 }
 
 
+class UnsupportedRepo(ValueError):
+    """仓库没有可识别的测试构建文件，需要用显式测试命令指定 runner。"""
+
+
 @dataclass(frozen=True, slots=True)
 class TestCommand:
     argv: tuple[str, ...]
@@ -126,7 +130,12 @@ def py_module(ctx, module: str, *args: str) -> list[str]:
     return [python_exe(ctx), "-m", module, *args]
 
 
-def _rel_worktree(ctx, base: Path) -> str:
+def rel_worktree(ctx, base: Path) -> str:
+    """构建目录在 worktree 内的相对路径；worktree 根显示为 '.'。
+
+    这个值同时用于命令的 cwd 与面向人的展示标签，避免把运行期哈希目录名
+    （worktree 以 run_id 命名）当成仓库子目录。
+    """
     worktree = Path(getattr(ctx.sandbox, "worktree", base)).resolve()
     try:
         rel = base.resolve().relative_to(worktree).as_posix()
@@ -325,7 +334,7 @@ def _ctest_args(ctx, base: Path, target: str) -> list[str]:
     build_dir = ""
     for name in ("build", "cmake-build-debug", "cmake-build-release", "out"):
         if (base / name).is_dir():
-            build_dir = _rel_worktree(ctx, base / name)
+            build_dir = rel_worktree(ctx, base / name)
             break
     argv = ["ctest", "--output-on-failure"]
     if build_dir:
@@ -346,7 +355,9 @@ def _argv_for(ctx, layout: ProjectLayout, target: str) -> list[str]:
             argv += ["--", target]
         return argv
     if runner == "maven":
-        argv = [_maven_exe(ctx, base), "-B", "-DfailIfNoTests=false"]
+        argv = [_maven_exe(ctx, base), "-B", "-DfailIfNoTests=false",
+                "-DskipTests=false", "-Dmaven.test.skip=false",
+                "-DtestFailureIgnore=false"]
         pattern = _java_pattern(target)
         if pattern:
             argv.append(f"-Dtest={pattern}")
@@ -364,7 +375,7 @@ def _argv_for(ctx, layout: ProjectLayout, target: str) -> list[str]:
         return _ctest_args(ctx, base, target)
     if runner == "make":
         return ["make", "test"]
-    raise ValueError(
+    raise UnsupportedRepo(
         f"未找到可用的测试构建文件（{', '.join(_BUILD_MARKERS)}）；"
         "请用 --test 传入完整命令，或设置 REPOPILOT_TEST_CMD")
 
@@ -385,8 +396,8 @@ def _command_from_template(ctx, template: str, target: str) -> TestCommand:
             argv += [*extra, package]
     layout = detect_project(ctx, target, prefer_runner=runner)
     base = layout.base if layout.marker else repo_dir(ctx)
-    return TestCommand(tuple(argv), _rel_worktree(ctx, base), runner, lang,
-                       _rel_worktree(ctx, base))
+    return TestCommand(tuple(argv), rel_worktree(ctx, base), runner, lang,
+                       rel_worktree(ctx, base))
 
 
 # ---------------------------------------------------------------- 入口
@@ -400,39 +411,39 @@ def resolve_test_command(ctx, spec: str | None = None) -> TestCommand:
         return _command_from_template(ctx, template, target)
     layout = detect_project(ctx, target)
     if not layout.runner:
-        raise ValueError(
+        raise UnsupportedRepo(
             "未识别的语言或构建系统。请用 --test 传入完整命令，"
             "或在仓库根提供 pom.xml / build.gradle / go.mod / CMakeLists.txt / Makefile / pyproject.toml")
     argv = _argv_for(ctx, layout, target)
-    return TestCommand(tuple(argv), _rel_worktree(ctx, layout.base), layout.runner,
-                       layout.lang, _rel_worktree(ctx, layout.base))
+    return TestCommand(tuple(argv), rel_worktree(ctx, layout.base), layout.runner,
+                       layout.lang, rel_worktree(ctx, layout.base))
 
 
 def resolve_lint_command(ctx) -> TestCommand | None:
     layout = detect_project(ctx)
     if layout.runner == "maven":
         return TestCommand((_maven_exe(ctx, layout.base), "-B", "-DskipTests", "compile"),
-                           _rel_worktree(ctx, layout.base), "maven", "java",
-                           _rel_worktree(ctx, layout.base))
+                           rel_worktree(ctx, layout.base), "maven", "java",
+                           rel_worktree(ctx, layout.base))
     if layout.runner == "gradle":
         return TestCommand((_gradle_exe(ctx, layout.base), "classes", "--console=plain"),
-                           _rel_worktree(ctx, layout.base), "gradle", "java",
-                           _rel_worktree(ctx, layout.base))
+                           rel_worktree(ctx, layout.base), "gradle", "java",
+                           rel_worktree(ctx, layout.base))
     if layout.runner == "go":
-        return TestCommand(("go", "build", "./..."), _rel_worktree(ctx, layout.base),
-                           "go", "go", _rel_worktree(ctx, layout.base))
+        return TestCommand(("go", "build", "./..."), rel_worktree(ctx, layout.base),
+                           "go", "go", rel_worktree(ctx, layout.base))
     if layout.runner == "ctest":
         build = next((layout.base / n for n in ("build", "cmake-build-debug", "out")
                       if (layout.base / n).is_dir()), None)
         if build is not None:
-            return TestCommand(("cmake", "--build", _rel_worktree(ctx, build)),
-                               _rel_worktree(ctx, layout.base), "cmake", "c",
-                               _rel_worktree(ctx, layout.base))
-        return TestCommand(("make", "-s"), _rel_worktree(ctx, layout.base),
-                           "make", "c", _rel_worktree(ctx, layout.base))
+            return TestCommand(("cmake", "--build", rel_worktree(ctx, build)),
+                               rel_worktree(ctx, layout.base), "cmake", "c",
+                               rel_worktree(ctx, layout.base))
+        return TestCommand(("make", "-s"), rel_worktree(ctx, layout.base),
+                           "make", "c", rel_worktree(ctx, layout.base))
     if layout.runner == "make":
-        return TestCommand(("make", "-s"), _rel_worktree(ctx, layout.base),
-                           "make", "c", _rel_worktree(ctx, layout.base))
+        return TestCommand(("make", "-s"), rel_worktree(ctx, layout.base),
+                           "make", "c", rel_worktree(ctx, layout.base))
     return None
 
 
@@ -441,8 +452,15 @@ _NO_TESTS = (
     "no tests were executed", "no tests to run", "no tests found",
     "no test files", "no test cases", "collected 0 items", "0 tests found",
 )
+# `go test ./...` 会为没有测试文件的包打印 `? pkg [no test files]`，
+# 同时为真正跑过测试的包打印 `ok pkg 0.01s`（命中缓存时是 `ok pkg (cached)`）。
+# 只要存在后者，本次验证就执行了测试，不能因为混合输出判成 no_tests。
+_GO_TESTS_RAN = re.compile(r"^ok\s+\S+\s+(?:\(cached\)|[0-9.]+s)", re.M)
 _COMPILE_ERRORS = ("compilation error", "compile failed", "compilation failure",
                    "could not resolve", "cannot find symbol", "syntax error")
+# 构建配置把测试跳过的输出：退出码为 0 且没有执行任何用例，按 no_tests 分类。
+_SKIPPED_TESTS = re.compile(
+    r"tests? (?:are|were) skipped|skipping tests|> task :[\w:-]*test[\w:-]* skipped")
 
 
 def classify(res: RunResult, runner: str) -> str:
@@ -455,12 +473,14 @@ def classify(res: RunResult, runner: str) -> str:
     if runner in ("maven", "gradle", "cmake"):
         if any(marker in out for marker in _COMPILE_ERRORS):
             return "error"
-        if any(marker in out for marker in _NO_TESTS):
+        if any(marker in out for marker in _NO_TESTS) or _SKIPPED_TESTS.search(out):
             return "no_tests"
         return "passed" if res.code == 0 else "failed"
     if runner == "go":
         if res.code != 0:
             return "failed"
+        if _GO_TESTS_RAN.search(out):
+            return "passed"
         if any(marker in out for marker in _NO_TESTS):
             return "no_tests"
         return "passed"

@@ -14,15 +14,19 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hmac
 import json
 import re
+import shutil
+import subprocess
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -33,6 +37,7 @@ from ..constants import (RUN_QUEUED, RUN_RUNNING, RUN_WAITING,
                          TERMINAL_STATUSES)
 from ..indexer.builder import IndexBuilder
 from ..indexer.service import IndexService
+from ..indexer.store import Store
 from ..logging import get_logger
 from ..memory.mem0_lite import Mem0Lite
 from ..memory.memorybank import MemoryBank
@@ -44,10 +49,22 @@ from ..trace import list_traces, prune_traces, read_trace
 log = get_logger("repopilot.api")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+WORKSPACE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 STRATEGIES = frozenset({"react", "rewoo", "rewoo_react", "rewoo_react_reflexion"})
 ROUTES = frozenset({"symbol", "bm25", "vector", "graph"})
 EVAL_MODES = frozenset({"retrieval", "tool", "strategy"})
 MAX_ISSUE_CHARS = 20_000
+MAX_UPLOAD_BYTES = 300 * 1024 * 1024
+MAX_UPLOAD_FILES = 8_000
+MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+UPLOAD_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".nuxt", ".tox",
+    ".gradle", ".idea", ".vscode", "site-packages",
+})
+# 本地密钥文件不进入工作区：模型上下文与沙箱都不需要它们；.env.example 保留。
+def _is_local_secret(name: str) -> bool:
+    return name.startswith(".env") and not name.endswith(".example")
 
 
 class RunRequest(BaseModel):
@@ -56,6 +73,7 @@ class RunRequest(BaseModel):
     strategy: str = "rewoo_react_reflexion"
     routes: list[str] = ["symbol", "bm25", "vector", "graph"]
     repo: str | None = None
+    workspace: str = "default"
 
 
 class EvalRequest(BaseModel):
@@ -71,12 +89,33 @@ def _under(path: Path, root: Path) -> bool:
         return False
 
 
+def _upload_rel_parts(filename: str) -> list[str] | None:
+    """把浏览器给的相对路径拆成安全组件；拒绝绝对路径与任何 `..` 段。"""
+    raw = (filename or "").replace("\\", "/")
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if parts and re.match(r"^[A-Za-z]:$", parts[0]):
+        parts = parts[1:]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return parts
+
+
+def _git(cwd: Path, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+    )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     s = settings or Settings.load()
     state: dict[str, object] = {}
     _runner_lock = threading.Lock()
     slots = threading.BoundedSemaphore(s.max_concurrent_runs)
     eval_lock = threading.Lock()
+    ws_root = s.data_dir / "workspaces"
+    workspaces: dict[str, dict] = {}
+    _ws_lock = threading.Lock()
 
     def runner() -> AgentRunner:
         # 双检锁：单例只建一次，避免并发请求各建一个 AgentRunner（各开一套 tracer/检索缓存）
@@ -85,6 +124,130 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if "runner" not in state:
                     state["runner"] = AgentRunner(s)
         return state["runner"]  # type: ignore[return-value]
+
+    # ---------------- 上传工作区 ----------------
+    def _ws_meta_path(ws_id: str) -> Path:
+        return ws_root / ws_id / "meta.json"
+
+    def _load_ws_meta(ws_id: str) -> dict | None:
+        if not WORKSPACE_ID_RE.match(ws_id or ""):
+            return None
+        path = _ws_meta_path(ws_id)
+        if not path.is_file():
+            return None
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        repo = Path(str(meta.get("repo", "")))
+        data = Path(str(meta.get("data", "")))
+        if not repo.is_dir() or not data.is_dir():
+            return None
+        if not (_under(repo, ws_root) and _under(data, ws_root)):
+            return None
+        meta["repo"] = str(repo.resolve())
+        meta["data"] = str(data.resolve())
+        return meta
+
+    def _ws_settings(meta: dict) -> Settings:
+        ws = dataclasses.replace(
+            s,
+            repo_root=Path(meta["repo"]),
+            data_dir=Path(meta["data"]),
+            git_root=None,
+            repo_subdir=".",
+            repo_python=None,
+            test_command=None,
+        )
+        ws.ensure_dirs()
+        return ws
+
+    def workspace_entry(ws_id: str) -> dict:
+        with _ws_lock:
+            entry = workspaces.get(ws_id)
+        if entry is not None:
+            return entry
+        meta = _load_ws_meta(ws_id)
+        if meta is None:
+            raise HTTPException(404, "workspace not found")
+        ws_settings = _ws_settings(meta)
+        entry = {"id": ws_id, "meta": meta, "settings": ws_settings,
+                 "runner": AgentRunner(ws_settings)}
+        with _ws_lock:
+            return workspaces.setdefault(ws_id, entry)
+
+    def select_runner(workspace: str) -> tuple[AgentRunner, Settings]:
+        if workspace in ("", "default"):
+            return runner(), s
+        entry = workspace_entry(workspace)
+        return entry["runner"], entry["settings"]
+
+    def workspace_items() -> list[dict]:
+        items = [{
+            "id": "default", "name": "默认仓库", "repo": str(s.repo_root),
+            "created": None, "file_count": None, "bytes": None,
+            "index_version": runner().store.get_meta("index_version"),
+        }]
+        if not ws_root.is_dir():
+            return items
+        for child in sorted(ws_root.iterdir(), key=lambda p: p.name):
+            meta = _load_ws_meta(child.name)
+            if meta is None:
+                continue
+            items.append({
+                "id": meta["id"], "name": meta.get("name") or meta["id"],
+                "repo": meta["repo"], "created": meta.get("created"),
+                "file_count": meta.get("file_count"), "bytes": meta.get("bytes"),
+                "index_version": _stored_index_version(Path(meta["data"])),
+            })
+        return items
+
+    def _stored_index_version(data_dir: Path | None = None) -> str | None:
+        db = (data_dir or s.data_dir) / "repopilot.db"
+        if not db.is_file():
+            return None
+        store = Store(db)
+        try:
+            return store.get_meta("index_version")
+        finally:
+            store.close()
+
+    def _workspace_for_repo(repo: str) -> str:
+        try:
+            resolved = Path(repo).resolve()
+        except OSError:
+            return "default"
+        if resolved == s.repo_root.resolve():
+            return "default"
+        if ws_root.is_dir():
+            for child in sorted(ws_root.iterdir(), key=lambda p: p.name):
+                meta = _load_ws_meta(child.name)
+                if meta and Path(meta["repo"]).resolve() == resolved:
+                    return meta["id"]
+        return "default"
+
+    def owner_of(run_id: str) -> tuple[AgentRunner, dict]:
+        rt = runner()
+        row = rt.store.get_run(run_id)
+        if row:
+            return rt, row
+        if ws_root.is_dir():
+            for child in sorted(ws_root.iterdir(), key=lambda p: p.name):
+                if not child.is_dir():
+                    continue
+                try:
+                    entry = workspace_entry(child.name)
+                except HTTPException:
+                    continue
+                row = entry["runner"].store.get_run(run_id)
+                if row:
+                    return entry["runner"], row
+        raise HTTPException(404, "run not found")
+
+    try:
+        ws_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log.warning("无法创建上传目录 %s：%s", ws_root, exc)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -137,7 +300,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(400, "run_id 非法")
         return run_id
 
-    def _spawn(job, name: str, run_id: str | None = None) -> None:
+    def _spawn(job, name: str, run_id: str | None = None,
+               rt: AgentRunner | None = None) -> None:
         if not slots.acquire(blocking=False):
             raise HTTPException(429, f"并发 run 已达上限（{s.max_concurrent_runs}）")
 
@@ -148,8 +312,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 log.exception("后台任务 %s 失败", name)
                 if run_id:
                     try:
-                        runner().store.add_event(run_id, "error",
-                                                 {"message": f"{type(exc).__name__}: {exc}"})
+                        (rt or runner()).store.add_event(
+                            run_id, "error", {"message": f"{type(exc).__name__}: {exc}"})
                     except Exception:  # noqa: BLE001
                         pass
             finally:
@@ -163,29 +327,161 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---------------- 基础 ----------------
     @app.get("/api/health")
-    def health() -> dict:
-        store = runner().store
+    def health(workspace: str = "default") -> dict:
+        rt, ws = select_runner(workspace)
         return {
             "ok": True,
-            "repo": str(s.repo_root),
-            "index_version": store.get_meta("index_version"),
-            "counts": store.stats(),
+            "workspace": workspace,
+            "repo": str(ws.repo_root),
+            "index_version": rt.store.get_meta("index_version"),
+            "counts": rt.store.stats(),
             "tools": tool_names(),
-            "llm": getattr(runner().llm, "name", "scripted"),
-            "sandbox": s.sandbox,
+            "llm": getattr(rt.llm, "name", "scripted"),
+            "sandbox": ws.sandbox,
             "auth": bool(s.api_token),
+            "workspaces": workspace_items(),
+        }
+
+    # ---------------- 上传工作区 ----------------
+    @app.get("/api/workspaces")
+    def list_workspaces() -> dict:
+        return {"items": workspace_items()}
+
+    @app.post("/api/workspaces")
+    def create_workspace(request: Request,
+                         files: list[UploadFile] = File(...),
+                         name: str = Form("")) -> dict:
+        if not files:
+            raise HTTPException(400, "没有收到文件")
+        if len(files) > MAX_UPLOAD_FILES:
+            raise HTTPException(400, f"文件数超过上限 {MAX_UPLOAD_FILES}")
+        declared = request.headers.get("content-length") or ""
+        if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"上传体积超过上限 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB")
+
+        incoming: list[tuple[UploadFile, list[str]]] = []
+        for f in files:
+            parts = _upload_rel_parts(f.filename or "")
+            if parts:
+                incoming.append((f, parts))
+        if not incoming:
+            raise HTTPException(400, "文件路径非法，未写入任何文件")
+
+        firsts = {attrs[0] for _, attrs in incoming}
+        strip_root = len(firsts) == 1 and all(len(attrs) >= 2 for _, attrs in incoming)
+
+        ws_id = uuid.uuid4().hex[:12]
+        ws_dir = ws_root / ws_id
+        repo_dir = ws_dir / "repo"
+        data_dir = ws_dir / "data"
+        total = 0
+        written = 0
+        skipped = 0
+        try:
+            repo_dir.mkdir(parents=True, exist_ok=False)
+            data_dir.mkdir(parents=True, exist_ok=True)
+            for upload, attrs in incoming:
+                rel = attrs[1:] if strip_root else attrs
+                if not rel:
+                    skipped += 1
+                    continue
+                if any(p in UPLOAD_SKIP_DIRS for p in rel[:-1]):
+                    skipped += 1
+                    continue
+                if rel[-1] in (".DS_Store", "Thumbs.db") or _is_local_secret(rel[-1]):
+                    skipped += 1
+                    continue
+                if getattr(upload, "size", None) and upload.size > MAX_UPLOAD_FILE_BYTES:
+                    skipped += 1
+                    continue
+                dest = repo_dir.joinpath(*rel)
+                if not _under(dest, repo_dir):
+                    skipped += 1
+                    continue
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("wb") as out:
+                        while True:
+                            chunk = upload.file.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > MAX_UPLOAD_BYTES:
+                                raise HTTPException(
+                                    413, f"上传体积超过上限 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB")
+                            out.write(chunk)
+                    written += 1
+                except HTTPException:
+                    raise
+                except OSError:
+                    skipped += 1
+            if written == 0:
+                raise HTTPException(400, "没有可写入的文件")
+
+            for args, fail_msg in (
+                (("init", "-q"), "初始化 git 仓库失败"),
+                (("config", "user.email", "repopilot@localhost"), "配置 git 用户失败"),
+                (("config", "user.name", "RepoPilot Upload"), "配置 git 用户失败"),
+                (("config", "core.autocrlf", "false"), "配置 git 换行失败"),
+                (("add", "-A", "-f"), "暂存上传文件失败"),
+                (("commit", "-q", "-m", "upload: workspace snapshot"), "提交上传快照失败"),
+            ):
+                proc = _git(repo_dir, *args)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip()[:500]
+                    raise HTTPException(400, f"{fail_msg}: {detail}")
+
+            display = (name.strip()[:80] or
+                       (incoming[0][1][0] if strip_root else "") or "上传仓库")
+            meta = {
+                "id": ws_id, "name": display, "repo": str(repo_dir.resolve()),
+                "data": str(data_dir.resolve()), "created": time.time(),
+                "file_count": written, "bytes": total, "skipped": skipped,
+            }
+            (ws_dir / "meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            ws_settings = _ws_settings(meta)
+            index_report: dict | None = None
+            index_error = ""
+            try:
+                builder = IndexBuilder(ws_settings)
+                try:
+                    index_report = builder.full_rebuild().as_dict()
+                finally:
+                    builder.store.close()
+            except Exception as exc:  # noqa: BLE001 - 文件已落盘，索引失败可重试
+                index_error = f"{type(exc).__name__}: {exc}"
+                log.exception("上传工作区 %s 建索引失败", ws_id)
+
+            entry = {"id": ws_id, "meta": meta, "settings": ws_settings,
+                     "runner": AgentRunner(ws_settings)}
+            with _ws_lock:
+                workspaces[ws_id] = entry
+        except Exception:
+            shutil.rmtree(ws_dir, ignore_errors=True)
+            raise
+
+        return {
+            "workspace": meta, "index": index_report, "index_error": index_error,
+            "items": workspace_items(),
         }
 
     # ---------------- 索引 ----------------
     @app.get("/api/index/status")
-    def index_status() -> dict:
-        return IndexService(s).status()
+    def index_status(workspace: str = "default") -> dict:
+        _, ws = select_runner(workspace)
+        return IndexService(ws).status()
 
     @app.post("/api/index/rebuild")
-    def index_rebuild(incremental: bool = True) -> dict:
-        b = IndexBuilder(s)
-        rep = b.incremental() if incremental else b.full_rebuild()
-        return rep.as_dict()
+    def index_rebuild(incremental: bool = True, workspace: str = "default") -> dict:
+        _, ws = select_runner(workspace)
+        b = IndexBuilder(ws)
+        try:
+            rep = b.incremental() if incremental else b.full_rebuild()
+            return rep.as_dict()
+        finally:
+            b.store.close()
 
     @app.get("/api/tools")
     def tools() -> dict:
@@ -209,64 +505,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         routes = tuple(dict.fromkeys(req.routes))
         if not routes or set(routes) - ROUTES:
             raise HTTPException(400, f"routes 只能包含 {sorted(ROUTES)}")
-        repo = str(s.repo_root)
+        rt, ws = select_runner(req.workspace)
+        repo = str(ws.repo_root)
         if req.repo:
             candidate = Path(req.repo).expanduser()
             if not candidate.is_absolute():
-                candidate = s.repo_root / candidate
-            if candidate.resolve() != s.repo_root.resolve():
-                raise HTTPException(400, "repo 必须是服务配置的仓库根目录")
-            repo = str(s.repo_root.resolve())
+                candidate = ws.repo_root / candidate
+            if candidate.resolve() != ws.repo_root.resolve():
+                raise HTTPException(400, "repo 必须是所选工作区的仓库根目录")
+            repo = str(ws.repo_root.resolve())
 
-        rt = runner()
         run_id = uuid.uuid4().hex
 
         def job() -> None:
-            final = rt.run(issue, req.test_cmd, run_id=run_id, strategy=req.strategy,
-                           routes=routes, repo=repo)
-            status = final.get("status") if final else None
-            if status not in TERMINAL_STATUSES:
-                log.warning("run %s 未落终态：%s", run_id, status)
+            _, final = rt.run(issue, req.test_cmd, run_id=run_id, strategy=req.strategy,
+                              routes=routes, repo=repo)
+            row = rt.store.get_run(run_id)
+            stored = row["status"] if row else None
+            # 等待审批是 run 的正常半程状态：恢复接口会接着把它推到终态。
+            if stored not in TERMINAL_STATUSES and stored != RUN_WAITING:
+                log.warning("run %s 未落终态：%s（final=%s）",
+                            run_id, stored, final.get("status") if final else None)
 
-        _spawn(job, f"run-{run_id}", run_id=run_id)
+        _spawn(job, f"run-{run_id}", run_id=run_id, rt=rt)
         return {"run_id": run_id, "status": RUN_QUEUED}
 
     @app.get("/api/runs")
-    def list_runs(limit: int = 30) -> dict:
-        rows = runner().store.list_runs(max(1, min(limit, 200)))
+    def list_runs(limit: int = 30, workspace: str = "default") -> dict:
+        rt, _ = select_runner(workspace)
+        rows = rt.store.list_runs(max(1, min(limit, 200)))
         return {"items": [dict(r) for r in rows]}
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict:
         _validate_run_id(run_id)
-        row = runner().store.get_run(run_id)
-        if not row:
-            raise HTTPException(404, "run not found")
+        rt, row = owner_of(run_id)
         data = dict(row)
         try:
             data["state"] = json.loads(data.get("state") or "{}")
         except (json.JSONDecodeError, TypeError):
             data["state"] = {}
+        data["workspace"] = _workspace_for_repo(str(data.get("repo") or ""))
         return data
 
     @app.post("/api/runs/{run_id}/approve")
     def approve(run_id: str) -> dict:
         _validate_run_id(run_id)
-        rt = runner()
-        row = rt.store.get_run(run_id)
-        if not row:
-            raise HTTPException(404, "run not found")
+        rt, row = owner_of(run_id)
         if row["status"] != RUN_WAITING:
             raise HTTPException(409, f"当前状态 {row['status']} 不允许审批")
-        _spawn(lambda: rt.resume(run_id), f"resume-{run_id}", run_id=run_id)
+        _spawn(lambda: rt.resume(run_id), f"resume-{run_id}", run_id=run_id, rt=rt)
         return {"run_id": run_id, "status": RUN_RUNNING}
 
     @app.get("/api/runs/{run_id}/events")
     async def events(request: Request, run_id: str, since: int = 0) -> StreamingResponse:
         _validate_run_id(run_id)
-        store = runner().store
-        if not await asyncio.to_thread(store.get_run, run_id):
-            raise HTTPException(404, "run not found")
+        rt, _ = owner_of(run_id)
+        store = rt.store
 
         async def stream():
             last = max(0, since)
@@ -305,18 +600,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---------------- 观测 ----------------
     @app.get("/api/traces")
     def traces(limit: int = 30) -> dict:
-        return {"items": list_traces(s.trace_dir, max(1, min(limit, 200)))}
+        cap = max(1, min(limit, 200))
+        dirs = [s.trace_dir]
+        if ws_root.is_dir():
+            for child in sorted(ws_root.iterdir(), key=lambda p: p.name):
+                meta = _load_ws_meta(child.name)
+                if meta:
+                    dirs.append(Path(meta["data"]) / "traces")
+        seen: dict[str, dict] = {}
+        for d in dirs:
+            for item in list_traces(d, cap):
+                key = str(item.get("trace_id") or item.get("id") or "")
+                seen.setdefault(key, item)
+        return {"items": list(seen.values())[:cap]}
 
     @app.get("/api/traces/{trace_id}")
     def trace(trace_id: str) -> dict:
         if not TRACE_ID_RE.match(trace_id):
             raise HTTPException(400, "trace_id 非法")
-        path = s.trace_dir / f"{trace_id}.jsonl"
-        if not path.is_file():
-            raise HTTPException(404, "trace not found")
-        spans = read_trace(path)
-        total = sum(x.get("duration_ms", 0) for x in spans)
-        return {"trace_id": trace_id, "spans": spans, "total_ms": round(total, 1)}
+        dirs = [s.trace_dir]
+        if ws_root.is_dir():
+            for child in sorted(ws_root.iterdir(), key=lambda p: p.name):
+                meta = _load_ws_meta(child.name)
+                if meta:
+                    dirs.append(Path(meta["data"]) / "traces")
+        for d in dirs:
+            path = d / f"{trace_id}.jsonl"
+            if path.is_file():
+                spans = read_trace(path)
+                total = sum(x.get("duration_ms", 0) for x in spans)
+                return {"trace_id": trace_id, "spans": spans,
+                        "total_ms": round(total, 1)}
+        raise HTTPException(404, "trace not found")
 
     # ---------------- 记忆 ----------------
     @app.get("/api/memory")

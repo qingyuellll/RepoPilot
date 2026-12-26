@@ -46,6 +46,17 @@ def tokenize(text: str, keep_stop: bool = False) -> list[str]:
     return [t for t in out if t not in STOP and len(t) >= 2]
 
 
+def normalize_patch(text: str) -> str:
+    """统一补丁文本的换行边界：CRLF 转 LF，去掉首尾空白行，末尾保留一个换行。
+
+    `git apply` 把缺少末尾换行的最后一行判为损坏（corrupt patch at line N）。
+    模型返回的 diff 与直接输出的 fenced diff 经常没有末尾换行，这里在进入
+    校验与落盘之前修正，让补丁解析只看内容本身。
+    """
+    body = (text or "").replace("\r\n", "\n").strip("\n")
+    return f"{body}\n" if body else ""
+
+
 def est_tokens(text: str) -> int:
     cn = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     return cn + max(1, (len(text) - cn) // 4)

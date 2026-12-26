@@ -235,7 +235,24 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _configure_stdio() -> None:
+    """把 CLI 输出固定为 UTF-8。
+
+    Windows 重定向到文件时，Python 使用系统代码页编码中文，日志文件里的字节
+    与其他工具默认读取的 UTF-8 不一致，回放时显示乱码。这里让终端、管道与
+    日志文件使用同一套 UTF-8 字节。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     ap = build_parser()
     a = ap.parse_args(argv)
     try:

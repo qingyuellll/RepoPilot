@@ -82,17 +82,272 @@ def test_repo_env_loads_only_with_explicit_trust(tmp_path: Path, monkeypatch):
 # ---------------------------------------------------------------- 补丁产物
 def test_worktree_diff_includes_created_files(demo_settings: Settings):
     from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
 
     sb = WorktreeSandbox(demo_settings, run_id="regress-diff-01")
     try:
         sb.setup()
-        (sb.worktree / "pkg" / "new_module.py").write_text(
-            "def brand_new():\n    return 42\n", encoding="utf-8")
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        out = impl.create_file(ctx, "pkg/new_module.py",
+                               "def brand_new():\n    return 42\n")
+        assert out.startswith("[created]"), out
         patch = sb.diff()
         assert "b/pkg/new_module.py" in patch
         assert "+def brand_new():" in patch
     finally:
         sb.cleanup()
+
+
+def test_worktree_diff_ignores_build_outputs(demo_settings: Settings):
+    """构建产物不是 Agent 改动：补丁只含写工具登记的路径。"""
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-diff-02")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        impl.create_file(ctx, "pkg/new_module.py",
+                         "def brand_new():\n    return 42\n")
+        for rel in ("build/classes/demo/App.class", ".gradle/8.10/cache.bin",
+                    ".pytest_cache/v/cache/nodeids"):
+            path = sb.worktree / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"generated")
+        patch = sb.diff()
+        assert "b/pkg/new_module.py" in patch
+        assert "build/" not in patch
+        assert ".gradle/" not in patch
+        assert ".pytest_cache/" not in patch
+    finally:
+        sb.cleanup()
+
+
+def test_apply_patch_accepts_missing_trailing_newline(demo_settings: Settings):
+    """模型常在 diff 末尾省略换行并停在修改行上。
+
+    git apply 分别会判成 corrupt patch 与 patch does not apply；
+    前者由 normalize_patch 补末尾换行，后者由补一行真实尾部上下文解决。
+    """
+    from repopilot.constants import APPLIED
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-patch-01")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        patch = ("--- a/pkg/calc.py\n+++ b/pkg/calc.py\n@@ -6,3 +6,3 @@\n"
+                 " def apply_discount(price: float, rate: float) -> float:\n"
+                 '     """按百分比打折。rate=20 表示减价 20%。"""\n'
+                 "-    return price - price * rate\n"
+                 "+    return price - price * rate / RATE_SCALE")
+        out = impl.apply_patch(ctx, patch)
+        assert out.startswith(APPLIED), out
+        text = (sb.worktree / "pkg" / "calc.py").read_text(encoding="utf-8")
+        assert "rate / RATE_SCALE" in text
+    finally:
+        sb.cleanup()
+
+
+def test_apply_patch_padding_keeps_strict_matching(demo_settings: Settings):
+    """补上下文只解决 hunk 截断；前镜像对不上的补丁仍然必须被拒绝。"""
+    from repopilot.constants import APPLY_FAILED
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-patch-02")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        patch = ("--- a/pkg/calc.py\n+++ b/pkg/calc.py\n@@ -6,3 +6,3 @@\n"
+                 " def apply_discount(price: float, rate: float) -> float:\n"
+                 "     \"\"\"这行内容与仓库不一致。\"\"\"\n"
+                 "-    return price - price * rate\n"
+                 "+    return price - price * rate / RATE_SCALE")
+        out = impl.apply_patch(ctx, patch)
+        assert out.startswith(APPLY_FAILED), out
+    finally:
+        sb.cleanup()
+
+
+# ---------------------------------------------------------------- 验证基线
+def test_apply_patch_rejects_test_file_edits(demo_settings: Settings):
+    """测试文件属于验证基线：补丁路径校验直接拒绝修改测试文件的补丁。"""
+    from repopilot.constants import APPLY_FAILED
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-oracle-01")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        test_file = sb.worktree / "tests" / "test_calc.py"
+        before = test_file.read_text(encoding="utf-8")
+        patch = ("--- a/tests/test_calc.py\n+++ b/tests/test_calc.py\n"
+                 "@@ -1,2 +1,2 @@\n"
+                 "-def test_discount_100_at_20():\n"
+                 "-    assert apply_discount(100, 20) == 80.0\n"
+                 "+def test_discount_100_at_20():\n"
+                 "+    assert True\n")
+        out = impl.apply_patch(ctx, patch)
+        assert out.startswith(APPLY_FAILED), out
+        assert test_file.read_text(encoding="utf-8") == before
+    finally:
+        sb.cleanup()
+
+
+def test_create_file_rejects_test_paths(demo_settings: Settings):
+    """新建文件同样受验证基线约束：跨语言测试路径被拒绝，源码路径正常创建。"""
+    from repopilot.constants import APPLY_FAILED
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-oracle-02")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        for rel in ("tests/test_new_case.py", "pkg/rules_test.go",
+                    "src/test/java/demo/CalcTest.java", "conftest.py"):
+            out = impl.create_file(ctx, rel, "VALUE = 1\n")
+            assert out.startswith(APPLY_FAILED), (rel, out)
+            assert not (sb.worktree / rel).exists()
+        out = impl.create_file(ctx, "pkg/oracle_helper.py", "VALUE = 1\n")
+        assert out.startswith("[created]"), out
+    finally:
+        sb.cleanup()
+
+
+def test_execute_test_restores_baseline_tests(demo_settings: Settings):
+    """绕过写工具直接改弱测试文件后，执行测试前仍从 HEAD 恢复基线测试。"""
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-oracle-03")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        path = sb.worktree / "tests" / "test_calc.py"
+        baseline = path.read_text(encoding="utf-8")
+        path.write_text("def test_discount_100_at_20():\n    assert True\n", encoding="utf-8")
+        result = impl.execute_test(ctx, "tests/test_calc.py")
+        assert result.kind == "failed", result.summary()
+        assert path.read_text(encoding="utf-8") == baseline
+
+        extra = sb.worktree / "tests" / "test_extra.py"
+        extra.write_text("def test_always_ok():\n    assert True\n", encoding="utf-8")
+        result = impl.execute_test(ctx, "tests/test_calc.py")
+        assert result.kind == "failed", result.summary()
+        assert not extra.exists(), "工作区新增的测试文件在验证前被移除"
+    finally:
+        sb.cleanup()
+
+
+def test_verdict_rejects_exit_zero_without_executed_tests(tmp_path, demo_settings: Settings):
+    """退出码 0 且没有任何用例执行（no_tests）时，verify 判定为未通过。"""
+    from types import SimpleNamespace
+
+    from repopilot.agent.nodes import AgentRuntime
+    from repopilot.sandbox.base import RunResult
+
+    (tmp_path / "go.mod").write_text("module demo\n", encoding="utf-8")
+
+    class _Sandbox:
+        kind = "subprocess"
+        worktree = tmp_path
+        repo_dir = tmp_path
+
+        def run(self, cmd, timeout=None, cwd=None):
+            return RunResult(0, "? demo/pkg [no test files]\n", "")
+
+        def diff(self):
+            return ""
+
+        def host_artifact(self, name):
+            return tmp_path / name
+
+        def exec_path(self, name):
+            return str(tmp_path / name)
+
+    settings = dataclasses.replace(demo_settings, test_command=None)
+    rt = AgentRuntime.__new__(AgentRuntime)
+    rt.s = settings
+    rt.store = rt.graph = rt.retriever = None
+    rt.memory = None
+    rt.sandbox = _Sandbox()
+    rt.llm = SimpleNamespace()
+    rt.tracer = None
+    rt.runner = None
+
+    out = rt.verify({"test_cmd": "", "test_runs": [], "run_id": "no-tests-01", "issue": "x"})
+    assert out["last_test_ok"] is False
+    assert out["test_runs"][0]["kind"] == "no_tests"
+    assert out["test_runs"][0]["reason"]
+
+
+def test_judge_and_skipped_runner_classification():
+    from repopilot.sandbox.base import RunResult
+    from repopilot.tools.testcmd import classify
+    from repopilot.verification import judge
+
+    ok, reason = judge(RunResult(0, "3 passed in 0.02s", "", kind="passed"))
+    assert ok is True and reason == ""
+    for kind in ("no_tests", "failed", "unavailable", "invalid", "timeout", "error"):
+        ok, reason = judge(RunResult(0, "", "", kind=kind))
+        assert ok is False and reason
+
+    skipped = RunResult(0, "[INFO] Tests are skipped.\n", "", kind="")
+    assert classify(skipped, "maven") == "no_tests"
+    gradle_skipped = RunResult(0, "> Task :test SKIPPED\n", "", kind="")
+    assert classify(gradle_skipped, "gradle") == "no_tests"
+
+
+def test_verification_uses_baseline_test_command(tmp_path):
+    """验证命令在定位阶段按基线仓库解析并固定；工作区删掉构建文件仍执行原 runner。"""
+    from types import SimpleNamespace
+
+    from repopilot.sandbox.base import RunResult
+    from repopilot.tools import impl
+    from repopilot.tools.testcmd import resolve_test_command
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "go.mod").write_text("module demo\n", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    class _Sandbox:
+        kind = "subprocess"
+        worktree = repo
+        repo_dir = repo
+
+        def run(self, cmd, timeout=None, cwd=None):
+            seen.append(list(cmd))
+            return RunResult(0, "ok  demo/pkg 0.01s\n", "")
+
+    settings = Settings.load(repo, tmp_path / "data")
+    ctx = SimpleNamespace(worktree=repo, sandbox=_Sandbox(), settings=settings)
+    tc = resolve_test_command(ctx, "")
+    plan = {"argv": list(tc.argv), "cwd": tc.cwd, "runner": tc.runner,
+            "lang": tc.lang, "base": tc.base}
+    (repo / "go.mod").unlink()
+
+    result = impl.execute_test(ctx, "", plan=plan)
+    assert result.kind == "passed"
+    assert seen and seen[0][:2] == ["go", "test"]
 
 
 # ---------------------------------------------------------------- 向量维度
@@ -171,6 +426,41 @@ def test_api_auth_and_input_guards(built_index: Settings):
                        json={**base, "test_cmd": "/etc/passwd"}).status_code == 400
     assert client.post("/api/runs", headers=headers,
                        json={**base, "repo": "C:/somewhere/else"}).status_code == 400
+
+
+def test_api_background_job_unpacks_runner_result(built_index: Settings, monkeypatch):
+    """后台任务按 (run_id, state) 解包；等待审批是正常状态，不记错误事件。"""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from repopilot.api import main as api_main
+    from repopilot.constants import RUN_WAITING
+    from repopilot.indexer.store import Store
+
+    finished = threading.Event()
+
+    def fake_run(self, issue, test_cmd="", run_id=None, **kwargs):
+        self.store.create_run(run_id, str(self.s.repo_root), issue, test_cmd)
+        self.store.update_run(run_id, status=RUN_WAITING)
+        finished.set()
+        return run_id, {"status": "running", "steps": 1}
+
+    monkeypatch.setattr(api_main.AgentRunner, "run", fake_run)
+    settings = dataclasses.replace(built_index, api_token="")
+    client = TestClient(api_main.create_app(settings))
+    resp = client.post("/api/runs", json={"issue": "折扣计算错误"})
+    assert resp.status_code == 200, resp.text
+    run_id = resp.json()["run_id"]
+    assert finished.wait(5), "后台任务没有执行"
+    assert client.get(f"/api/runs/{run_id}").json()["status"] == RUN_WAITING
+
+    store = Store(settings.db_path)
+    try:
+        errors = [e for e in store.events_since(run_id) if e["type"] == "error"]
+    finally:
+        store.close()
+    assert errors == [], "元组解包失败会被记成 error 事件"
 
 
 def test_sse_query_token_accepts_non_ascii(built_index: Settings):

@@ -22,6 +22,7 @@ from ..languages import group_paths_by_language, language_for_path, language_lab
 from ..logging import get_logger
 from ..tools import registry as tools_reg
 from ..tools.impl import execute_lint, execute_test
+from ..verification import judge
 from . import prompts
 from .nodes import WRITE_TOOLS, AgentRuntime, _clip_observation, _patch_files
 from .state import RepoState
@@ -300,12 +301,15 @@ class TeamAgent:
         with self.r._span("team.review") as sp:
             self.r.emit("stage", stage="review")
             ctx = self.r.tool_ctx(state)
-            result = execute_test(ctx, state.get("test_cmd") or None)
+            result = execute_test(ctx, state.get("test_cmd") or None,
+                                  plan=state.get("test_plan") or None)
             if result.kind == "unavailable" and not result.runner:
                 result = execute_lint(ctx)
-            ok = result.ok
+            ok, reason = judge(result)
             kind = getattr(result, "kind", "unknown")
             log_text = result.summary(6000)
+            if reason:
+                log_text = f"{reason}\n{log_text}"
             self.r.emit("verify", ok=ok, kind=kind, log=log_text[:800])
             if ok:
                 sp.set(ok=True)
@@ -334,9 +338,12 @@ class TeamAgent:
                 notes = ["(脚本化复盘) 失败信号: " + (lines[0] if lines else "无明确失败行")]
             retries = state.get("retries", 0) + 1
             sp.set(ok=False, retries=retries)
+            run_info = {"log": log_text[:8000], "ok": False, "kind": kind}
+            if reason:
+                run_info["reason"] = reason
             return {"stage": "code" if retries < 2 else "done", "last_test_ok": False,
                     "notes": notes, "retries": retries,
-                    "test_runs": [{"log": log_text[:8000], "ok": False, "kind": kind}],
+                    "test_runs": [run_info],
                     "tokens": self.r._charge(state, prompt + log_text)}
 
     # ---------------- 收尾（复用单 agent） ----------------

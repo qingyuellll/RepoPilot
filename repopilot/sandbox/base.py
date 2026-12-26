@@ -8,15 +8,17 @@
 产物永远是 `diff()` 出来的补丁，而不是"已经改乱的目录"。
 
 审计修复点：
-1. 子进程环境使用白名单，宿主机的 API Key、数据库密码不会传给仓库代码。
+1. 子进程环境使用白名单，宿主机的 API Key、数据库密码不会传给子进程。
 2. 超时按进程树终止。旧实现只杀直接子进程，pytest 派生的进程会继续跑。
-3. `diff` 先 `git add -A -N`，新建文件也能出现在补丁里；`reset` 同时清掉 index 与未跟踪文件。
+3. `diff` 只登记写工具报告过的路径，补丁包含 Agent 新建的文件；
+   测试与构建在 worktree 里留下的 `.gradle`、`build`、`target` 等产物不进入补丁。
 4. 复用 worktree 前校验归属标记，避免 run_id 撞车时读到别人的工作区。
 5. Docker 容器加 `--cap-drop=ALL --read-only --init`，只挂载 worktree 与本次运行的临时目录，
    `cwd` 映射进容器，临时产物按 run 隔离。
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -30,6 +32,7 @@ from typing import Protocol
 from ..config import Settings
 from ..logging import get_logger
 from ..pathutil import resolve_under
+from ..verification import is_test_baseline
 
 log = get_logger("repopilot.sandbox")
 
@@ -53,6 +56,19 @@ def _safe_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
+
+
+def _clean_rel(raw: str) -> str | None:
+    """把补丁里的路径统一成仓库相对路径；越界与 /dev/null 返回 None。"""
+    name = str(raw or "").strip().replace("\\", "/")
+    if name.startswith(("a/", "b/")):
+        name = name[2:]
+    if not name or name == "/dev/null":
+        return None
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts:
+        return None
+    return path.as_posix()
 
 
 @dataclass(slots=True)
@@ -92,6 +108,7 @@ class Sandbox(Protocol):
     def run(self, cmd: list[str], timeout: int | None = None, cwd: str | None = None) -> RunResult: ...
     def diff(self) -> str: ...
     def reset(self) -> None: ...
+    def restore_test_baseline(self) -> list[str]: ...
     def cleanup(self) -> None: ...
     def exec_path(self, name: str) -> str: ...
     def host_artifact(self, name: str) -> Path: ...
@@ -202,6 +219,79 @@ class WorktreeSandbox:
         self.worktree = self.root
         self._tmp = settings.tmp_dir / self.run_id
         self._marker = settings.data_dir / "worktrees" / f"{self.run_id}.owner"
+        self._touched_file = settings.data_dir / "worktrees" / f"{self.run_id}.touched.json"
+        self._touched: set[str] = self._load_touched()
+
+    # ---------------- 写路径记录 ----------------
+    def _load_touched(self) -> set[str]:
+        """恢复本次运行写工具报告过的路径，进程重启后补丁仍只含 Agent 改动。"""
+        try:
+            data = json.loads(self._touched_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        return {str(item) for item in data if isinstance(item, str)}
+
+    def note_writes(self, paths) -> None:
+        """登记写工具落盘的仓库相对路径。
+
+        补丁以这些路径为准生成：Agent 新建的源文件进入补丁，测试与构建
+        在 worktree 里产生的缓存目录不进入补丁。
+        """
+        changed = False
+        for raw in paths:
+            rel = _clean_rel(raw)
+            if rel is None or rel in self._touched:
+                continue
+            self._touched.add(rel)
+            changed = True
+        if changed:
+            self._save_touched()
+
+    def _save_touched(self) -> None:
+        try:
+            self._touched_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._touched_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(self._touched), ensure_ascii=False),
+                           encoding="utf-8")
+            tmp.replace(self._touched_file)
+        except OSError as exc:
+            log.warning("记录写路径失败: %s", exc)
+
+    def restore_test_baseline(self) -> list[str]:
+        """把工作区的测试文件恢复为 HEAD 基线版本，并移除工作区新增的测试文件。
+
+        返回被恢复的仓库相对路径。执行测试前调用，判定基准由此始终来自基线提交；
+        恢复动作同时从写路径登记里移除对应条目，补丁只保留源码改动。
+        """
+        if not self.repo_dir.exists():
+            return []
+        restored: list[str] = []
+        code, out, _ = _git(self.repo_dir, "diff", "--name-only", "-z", "--relative",
+                            "--no-renames", "HEAD", "--", ".")
+        if code == 0:
+            changed = sorted({rel for rel in out.split("\0")
+                              if rel and is_test_baseline(rel)})
+            if changed:
+                back, _, err = _git(self.repo_dir, "checkout", "HEAD", "--", *changed)
+                if back == 0:
+                    restored.extend(changed)
+                else:
+                    log.warning("恢复基线测试文件失败: %s", err.strip()[:200])
+        code, out, _ = _git(self.repo_dir, "ls-files", "--others", "--exclude-standard",
+                            "-z", "--", ".")
+        if code == 0:
+            for rel in (p for p in out.split("\0") if p and is_test_baseline(p)):
+                try:
+                    resolve_under(self.repo_dir, rel).unlink(missing_ok=True)
+                    restored.append(rel)
+                except (OSError, ValueError) as exc:
+                    log.warning("移除新增测试文件失败 %s: %s", rel, exc)
+        if restored:
+            kept = self._touched.intersection(restored)
+            if kept:
+                self._touched.difference_update(kept)
+                self._save_touched()
+        return restored
 
     # ---------------- 路径 ----------------
     @property
@@ -300,16 +390,22 @@ class WorktreeSandbox:
     def diff(self) -> str:
         """返回逻辑仓库根下的 unified diff，路径与索引基准一致。
 
-        `git add -A -N .` 把未跟踪文件登记为 intent-to-add，`git diff HEAD --relative`
-        才会输出"新文件"片段，并把路径裁到逻辑仓库根；`--repo` 指向子目录时，
-        补丁路径不再带子目录前缀，模型与索引看到的是同一套路径。
+        只把写工具报告过的新文件登记为 intent-to-add，`git diff HEAD --relative`
+        才会输出"新文件"片段；测试与构建产生的 `.gradle`、`build`、`target`
+        等未跟踪产物不进入补丁。`--repo` 指向子目录时路径裁到逻辑仓库根，
+        模型与索引看到的是同一套路径。
         """
         if not self.repo_dir.exists():
             return ""
-        code, _, err = _git(self.repo_dir, "add", "-A", "-N", ".")
-        if code != 0:
-            log.warning("git add -N 失败: %s", err.strip()[:200])
-        code, out, err = _git(self.repo_dir, "diff", "HEAD", "--relative", "--binary")
+        new_files = [p for p in sorted(self._touched)
+                     if (self.repo_dir / p).is_file()]
+        if new_files:
+            # -f：写工具明确创建的路径即使命中 .gitignore 也进入补丁；
+            # 未登记的构建产物不在参数里，因此不会出现。
+            code, _, err = _git(self.repo_dir, "add", "-f", "-N", "--", *new_files)
+            if code != 0:
+                log.warning("git add -N 失败: %s", err.strip()[:200])
+        code, out, err = _git(self.repo_dir, "diff", "HEAD", "--relative", "--binary", "--", ".")
         if code != 0:
             log.warning("git diff 失败: %s", err.strip()[:200])
             return ""
@@ -326,9 +422,12 @@ class WorktreeSandbox:
             return
         _git(self.repo_dir, "reset", "--hard", "HEAD")
         _git(self.repo_dir, "clean", "-fd")
+        self._touched.clear()
+        self._touched_file.unlink(missing_ok=True)
 
     def cleanup(self) -> None:
         self._marker.unlink(missing_ok=True)
+        self._touched_file.unlink(missing_ok=True)
         if self.root.exists():
             _git(self._git_repo, "worktree", "remove", "--force", str(self.root))
             shutil.rmtree(self.root, ignore_errors=True)
@@ -427,6 +526,12 @@ class DockerSandbox(WorktreeSandbox):
             "-e", f"TMPDIR={self.CONTAINER_TMP}",
             "-e", f"HOME={self.CONTAINER_TMP}",
             "-e", f"REPOPILOT_TMP={self.CONTAINER_TMP}",
+            # JVM 从 passwd 读取 user.home，忽略 HOME；根文件系统只读时
+            # Gradle 与 Maven 会尝试写 /root/.gradle 或 /root/.m2 并失败。
+            # 这两个变量把构建缓存与本地仓库固定到可写挂载点。
+            "-e", f"GRADLE_USER_HOME={self.CONTAINER_TMP}/.gradle",
+            "-e", f"MAVEN_OPTS=-Duser.home={self.CONTAINER_TMP} "
+                  f"-Dmaven.repo.local={self.CONTAINER_TMP}/.m2/repository",
             self.s.sandbox_image,
             *cmd,
         ]
@@ -474,6 +579,7 @@ def cleanup_stale_worktrees(settings: Settings, max_age_s: float = 86_400.0) -> 
         _git(settings.repo_root, "worktree", "remove", "--force", str(root))
         shutil.rmtree(root, ignore_errors=True)
         shutil.rmtree(settings.tmp_dir / run_id, ignore_errors=True)
+        (base / f"{run_id}.touched.json").unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
         removed += 1
     if removed:

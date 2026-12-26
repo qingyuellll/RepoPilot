@@ -12,9 +12,12 @@
 5. SBFL 产物按 run 隔离，Docker 内的 `/work` 路径会映射回仓库相对路径。
 6. `run_test` 不再修改节点状态副本；测试结果只通过返回值传递。
 7. 测试与编译命令按语言分派，支持 pytest / Maven / Gradle / go test / CTest / Make。
+8. 测试文件属于验证基线：写工具只接受源码路径，执行测试前从 HEAD 恢复测试文件，
+   补丁落盘后核对受保护路径的实际改动。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -27,8 +30,11 @@ from ..logging import get_logger
 from ..pathutil import (INTERNAL_DIRS, INTERNAL_FILES, is_internal_rel, is_test_path,
                         iter_source_files, resolve_under)
 from ..sandbox.base import RunResult, _safe_env
-from .testcmd import (PYTEST_ISOLATION, classify, clean_target, looks_like_command,
-                      py_module as _py, resolve_lint_command, resolve_test_command)
+from ..textutil import normalize_patch
+from ..verification import is_test_baseline
+from .testcmd import (PYTEST_ISOLATION, TestCommand, UnsupportedRepo, classify,
+                      clean_target, looks_like_command, py_module as _py,
+                      resolve_lint_command, resolve_test_command)
 
 if TYPE_CHECKING:
     from .registry import ToolContext
@@ -85,7 +91,10 @@ def _write_root(ctx: ToolContext) -> Path:
 
 
 def _protected_path(name: str) -> str | None:
-    low = name.replace("\\", "/").lower()
+    norm = name.replace("\\", "/")
+    if is_test_baseline(norm):
+        return f"测试文件由验证基线提供，写工具只修改源码: {name}"
+    low = norm.lower()
     if low in _PROTECTED_NAMES:
         return f"受保护文件: {name}"
     if low.endswith(_PROTECTED_SUFFIXES):
@@ -111,6 +120,37 @@ def _git(cwd: Path, *args: str, timeout: float = 30.0) -> subprocess.CompletedPr
     git = shutil.which("git") or "git"
     return subprocess.run([git, *args], cwd=str(cwd), capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout, env=_safe_env())
+
+
+def _changed_worktree_paths(root: Path) -> list[str]:
+    """工作区相对 HEAD 的改动路径与未跟踪文件，路径相对 root。"""
+    out: list[str] = []
+    tracked = _git(root, "-c", "core.quotepath=false", "diff", "--name-only",
+                   "--relative", "--no-renames", "HEAD", "--", ".")
+    if tracked.returncode == 0:
+        out.extend(line for line in tracked.stdout.splitlines() if line)
+    untracked = _git(root, "-c", "core.quotepath=false", "ls-files", "--others",
+                     "--exclude-standard", "--", ".")
+    if untracked.returncode == 0:
+        out.extend(line for line in untracked.stdout.splitlines() if line)
+    return out
+
+
+def _protected_worktree_state(root: Path) -> dict[str, str]:
+    """工作区中受保护路径的当前内容指纹。
+
+    补丁落盘前后各取一次：受保护路径的指纹出现变化，说明本次落盘通过
+    头解析之外的方式改到了验证基线，调用方据此回滚。
+    """
+    state: dict[str, str] = {}
+    for rel in _changed_worktree_paths(root):
+        if _protected_path(rel) is None:
+            continue
+        try:
+            state[rel] = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+        except OSError:
+            state[rel] = "missing"
+    return state
 
 
 # ---------------------------------------------------------------- 只读
@@ -355,6 +395,16 @@ def _artifact_rel(ctx: ToolContext, root: Path, name: str) -> str:
         return raw
 
 
+def _restore_test_baseline(ctx: ToolContext) -> None:
+    """执行测试前把工作区里的测试文件恢复为 HEAD 基线版本。"""
+    restore = getattr(ctx.sandbox, "restore_test_baseline", None)
+    if not callable(restore):
+        return
+    restored = restore()
+    if restored:
+        _warn(ctx, "执行测试前已恢复基线测试文件: " + ", ".join(restored[:6]))
+
+
 def sbfl_rank(ctx: ToolContext, test_target: str | None = None) -> str:
     """频谱定位（简化版 Ochiai）。
 
@@ -372,6 +422,7 @@ def sbfl_rank(ctx: ToolContext, test_target: str | None = None) -> str:
     if project.runner != "pytest":
         return (f"[sbfl] 该仓库的测试 runner 是 {project.runner or '未知'}，"
                 "频谱定位依赖 Python coverage。请用 execute_test 的失败输出与 grep_symbol 定位。")
+    _restore_test_baseline(ctx)
     # 命令模板里的完整命令不当作 pytest 目标；此时跑全量测试采集覆盖率。
     target = "" if looks_like_command(test_target or "") else _target(ctx, test_target)
     data_arg = ctx.sandbox.exec_path("coverage.data")
@@ -438,8 +489,8 @@ def sbfl_rank(ctx: ToolContext, test_target: str | None = None) -> str:
 
 
 # ---------------------------------------------------------------- 写
-def _validate_patch_paths(patch: str) -> str | None:
-    """返回错误信息；None 表示路径全部合法。"""
+def patch_paths(patch: str) -> list[str]:
+    """补丁涉及的路径，保持出现顺序并跳过 /dev/null。"""
     paths: list[str] = []
     for line in patch.splitlines():
         m = _DIFF_PATH.match(line)
@@ -451,7 +502,12 @@ def _validate_patch_paths(patch: str) -> str | None:
         m = _RENAME.match(line)
         if m:
             paths.append(m.group(1).strip())
-    for raw in paths:
+    return [raw for raw in paths if raw != "/dev/null"]
+
+
+def _validate_patch_paths(patch: str) -> str | None:
+    """返回错误信息；None 表示路径全部合法。"""
+    for raw in patch_paths(patch):
         if raw == "/dev/null":
             continue
         if raw.startswith('"') or raw.startswith("'"):
@@ -472,7 +528,118 @@ def _validate_patch_paths(patch: str) -> str | None:
     return None
 
 
+_HUNK_HEAD = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
+_NEW_PATH = re.compile(r"^\+\+\+\s+(\S+)")
+
+
+def _split_patch_sections(lines: list[str]) -> list[list[str]]:
+    """按文件切分 unified diff；hunk 内的 `---` 开头内容不会被误判为文件头。"""
+    sections: list[list[str]] = []
+    current: list[str] = []
+    in_hunk = False
+    old_left = new_left = 0
+    for line in lines:
+        if in_hunk:
+            current.append(line)
+            if line.startswith((" ", "-")):
+                old_left -= 1
+            if line.startswith((" ", "+")):
+                new_left -= 1
+            if old_left <= 0 and new_left <= 0:
+                in_hunk = False
+            continue
+        if _HUNK_HEAD.match(line):
+            in_hunk = True
+            current.append(line)
+            continue
+        new_file = line.startswith("diff --git ") or (
+            line.startswith("--- ") and any(x.startswith("+++ ") for x in current))
+        if new_file and current:
+            sections.append(current)
+            current = []
+        current.append(line)
+    if current:
+        sections.append(current)
+    return sections
+
+
+def _section_target(section: list[str]) -> str | None:
+    for line in section:
+        m = _NEW_PATH.match(line)
+        if not m:
+            continue
+        raw = m.group(1)
+        if raw == "/dev/null":
+            return None
+        if raw.startswith(("a/", "b/")):
+            raw = raw[2:]
+        return raw
+    return None
+
+
+def _read_preimage(path: Path) -> list[str] | None:
+    """目标文件的现有行，用于补齐 hunk 的尾部上下文；读不了时返回 None。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _pad_hunk_tail(body: list[str], old_start: int, pre: list[str]) -> list[str]:
+    """hunk 以增删行结尾时补一行真实上下文。
+
+    `git apply` 默认要求 hunk 至少带一行尾部上下文，否则报 "patch does not apply"
+    （模型生成的 diff 常把补丁截在修改行上）。补齐后仍走严格匹配，定位偏移不会被放宽。
+    """
+    real = [line for line in body if not line.startswith("\\")]
+    if not real or real[-1].startswith(" "):
+        return []
+    if body and body[-1].startswith("\\"):
+        return []
+    old_len = sum(1 for line in real if line.startswith((" ", "-")))
+    idx = old_start + old_len - 1
+    if idx < 0 or idx >= len(pre):
+        return []
+    return [" " + pre[idx] + "\n"]
+
+
+def _pad_patch_context(patch: str, root: Path) -> str:
+    """逐文件补齐 hunk 尾部上下文；只处理文本补丁，二进制片段保持原样。"""
+    out: list[str] = []
+    for section in _split_patch_sections(patch.splitlines(keepends=True)):
+        if any("GIT binary patch" in line for line in section):
+            out.extend(section)
+            continue
+        target = _section_target(section)
+        pre = _read_preimage(root / target) if target else None
+        if pre is None:
+            out.extend(section)
+            continue
+        i = 0
+        while i < len(section):
+            line = section[i]
+            m = _HUNK_HEAD.match(line)
+            if not m:
+                out.append(line)
+                i += 1
+                continue
+            j = i + 1
+            while j < len(section) and not _HUNK_HEAD.match(section[j]):
+                j += 1
+            body = section[i + 1:j]
+            out.append(line)
+            out.extend(body)
+            out.extend(_pad_hunk_tail(body, int(m.group(1)), pre))
+            i = j
+    return "".join(out)
+
+
 def apply_patch(ctx: ToolContext, patch: str) -> str:
+    patch = normalize_patch(patch)
     if not patch or "---" not in patch or "@@" not in patch:
         return "[error] patch 不是 unified diff（需要 ---/+++/@@ 头）"
     if len(patch.encode("utf-8")) > ctx.settings.max_patch_bytes:
@@ -484,7 +651,9 @@ def apply_patch(ctx: ToolContext, patch: str) -> str:
         root = _write_root(ctx)
     except ValueError as exc:
         return f"{APPLY_FAILED} {exc}"
+    patch = _pad_patch_context(patch, root)
     tmp = ctx.sandbox.host_artifact("repopilot.patch")
+    before = _protected_worktree_state(root)
     try:
         tmp.write_bytes(patch.encode("utf-8"))
         # 模型生成的 hunk 头行数经常与实际行数差一两行；--recount 按正文重算。
@@ -494,12 +663,22 @@ def apply_patch(ctx: ToolContext, patch: str) -> str:
         real = _git(root, "apply", "--recount", str(tmp), timeout=30)
         if real.returncode != 0:
             return f"{APPLY_FAILED}\n{real.stderr[:800]}"
+        after = _protected_worktree_state(root)
+        if after != before:
+            # 头解析与实际落盘结果不一致时回滚本次补丁，验证基线保持基线版本。
+            _git(root, "apply", "-R", "--recount", str(tmp), timeout=30)
+            touched = sorted(k for k in set(before) | set(after)
+                             if before.get(k) != after.get(k))
+            return f"{APPLY_FAILED} 补丁落盘触及受保护路径，已回滚: {', '.join(touched)[:200]}"
     except subprocess.TimeoutExpired:
         return f"{APPLY_FAILED} git apply 超时"
     except OSError as exc:
         return f"{APPLY_FAILED} 无法写入临时补丁: {exc}"
     finally:
         tmp.unlink(missing_ok=True)
+    note = getattr(ctx.sandbox, "note_writes", None)
+    if note is not None:
+        note(patch_paths(patch))
     return f"{APPLIED} 补丁已写入 {root}（共 {len(patch.splitlines())} 行）"
 
 
@@ -520,6 +699,9 @@ def create_file(ctx: ToolContext, path: str, content: str) -> str:
         p.write_text(content, encoding="utf-8")
     except OSError as exc:
         return f"[error] 写入失败: {exc}"
+    note = getattr(ctx.sandbox, "note_writes", None)
+    if note is not None:
+        note([path])
     return f"[created] {path} ({len(content.splitlines())} 行)"
 
 
@@ -533,11 +715,7 @@ def _target(ctx: ToolContext, target: str | None) -> str:
     return clean_target(target)
 
 
-def _run_spec(ctx: ToolContext, spec: str | None) -> RunResult:
-    try:
-        tc = resolve_test_command(ctx, spec)
-    except ValueError as exc:
-        return RunResult(2, "", str(exc), kind="unavailable")
+def _run_command(ctx: ToolContext, tc: TestCommand) -> RunResult:
     res = ctx.sandbox.run(list(tc.argv), timeout=ctx.settings.sandbox_timeout_s,
                           cwd=tc.cwd)
     res.command = tc.describe()
@@ -546,14 +724,44 @@ def _run_spec(ctx: ToolContext, spec: str | None) -> RunResult:
     return res
 
 
-def execute_test(ctx: ToolContext, target: str | None = None) -> RunResult:
-    """结构化的测试执行结果。verify 节点用 `.ok` 与 `.kind` 判断，绝不解析字符串。"""
+def _run_spec(ctx: ToolContext, spec: str | None) -> RunResult:
+    try:
+        tc = resolve_test_command(ctx, spec)
+    except UnsupportedRepo as exc:
+        return RunResult(2, "", str(exc), kind="unavailable")
+    except ValueError as exc:
+        return RunResult(2, "", str(exc), kind="invalid")
+    return _run_command(ctx, tc)
+
+
+def _plan_command(plan: dict) -> TestCommand | None:
+    """把基线阶段解析好的测试命令还原成 TestCommand。"""
+    argv = tuple(str(x) for x in (plan.get("argv") or ()) if x)
+    if not argv:
+        return None
+    return TestCommand(argv, str(plan.get("cwd") or "."), str(plan.get("runner") or ""),
+                       str(plan.get("lang") or ""), str(plan.get("base") or "."))
+
+
+def execute_test(ctx: ToolContext, target: str | None = None,
+                 plan: dict | None = None) -> RunResult:
+    """结构化的测试执行结果。verify 节点用 `judge()` 判定，绝不解析字符串。
+
+    `plan` 是基线阶段（locate，任何写操作之前）解析好的测试命令；
+    带上它后，验证调用哪条命令由基线仓库决定，与工作区的后续改动无关。
+    """
     if ctx.sandbox is None:
         return RunResult(2, "", "无沙箱", kind="unavailable")
+    _restore_test_baseline(ctx)
+    if plan:
+        tc = _plan_command(plan)
+        if tc is None:
+            return RunResult(2, "", "基线测试命令为空", kind="unavailable")
+        return _run_command(ctx, tc)
     try:
         spec = _target(ctx, target)
     except ValueError as exc:
-        return RunResult(2, "", str(exc), kind="unavailable")
+        return RunResult(2, "", str(exc), kind="invalid")
     return _run_spec(ctx, spec)
 
 

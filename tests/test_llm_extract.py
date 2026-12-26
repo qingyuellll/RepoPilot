@@ -28,3 +28,16 @@ def test_extract_json_accepts_fenced_diff():
            "-1\n+2\n```")
     data = _extract_json(raw)
     assert data["patch"].startswith("--- a/a.py")
+
+
+def test_extract_json_normalizes_patch_newlines():
+    """补丁缺少末尾换行时补一个，CRLF 统一为 LF。"""
+    direct = "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-1\n+2"
+    data = _extract_json(direct)
+    assert data["patch"].endswith("\n"), repr(data["patch"])
+    assert "\r" not in data["patch"]
+
+    wrapped = '{"patch": "--- a/a.py\\r\\n+++ b/a.py\\r\\n@@ -1 +1 @@\\r\\n-1\\r\\n+2"}'
+    data = _extract_json(wrapped)
+    assert data["patch"].endswith("\n"), repr(data["patch"])
+    assert "\r" not in data["patch"]

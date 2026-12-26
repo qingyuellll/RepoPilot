@@ -18,7 +18,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <Link href="/eval">评测</Link>
           </nav>
           <span className="spacer" />
-          <span className="meta">四路召回 · ReWOO/ReAct/Reflexion · 沙箱验证</span>
+          <span className="meta">四路召回 · Python/Java/Go/C · 四角色协作 · 沙箱验证</span>
         </header>
         <main className="shell">{children}</main>
       </body>

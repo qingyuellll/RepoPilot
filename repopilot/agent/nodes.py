@@ -34,7 +34,8 @@ from ..textutil import est_tokens
 from ..tools import registry as tools_reg
 from ..tools.impl import execute_lint, execute_test
 from ..tools.registry import ToolContext
-from ..tools.testcmd import detect_project
+from ..tools.testcmd import detect_project, rel_worktree, resolve_test_command
+from ..verification import judge
 from . import prompts
 from .llm import LLM
 from .state import RepoState
@@ -177,6 +178,13 @@ class AgentRuntime:
             languages = list(groups)
             language_notes: list[str] = []
             ctx = self.tool_ctx(state)
+            test_plan: dict = {}
+            try:
+                tc = resolve_test_command(ctx, state.get("test_cmd") or "")
+                test_plan = {"argv": list(tc.argv), "cwd": tc.cwd, "runner": tc.runner,
+                             "lang": tc.lang, "base": tc.base}
+            except ValueError:
+                test_plan = {}
             for lang, paths in groups.items():
                 try:
                     layout = detect_project(ctx, paths[0])
@@ -186,7 +194,7 @@ class AgentRuntime:
                 if layout is not None and layout.runner:
                     language_notes.append(
                         f"{language_label(lang)}: 测试 runner={layout.runner}，"
-                        f"构建目录={layout.base.name or '.'}")
+                        f"构建目录={rel_worktree(ctx, layout.base)}")
                 else:
                     language_notes.append(
                         f"{language_label(lang)}: 候选文件 {len(paths)} 个，未找到构建文件")
@@ -205,6 +213,7 @@ class AgentRuntime:
                 "candidates": [f.as_dict() for f in files],
                 "evidence": [e.as_dict() for e in evs],
                 "sbfl": sbfl_lines,
+                "test_plan": test_plan,
                 "languages": languages,
                 "language_groups": groups,
                 "language_notes": language_notes,
@@ -450,17 +459,23 @@ class AgentRuntime:
         with self._span("agent.verify") as sp:
             self.emit("stage", stage="verify")
             ctx = self.tool_ctx(state)
-            result = execute_test(ctx, state.get("test_cmd") or None)
+            result = execute_test(ctx, state.get("test_cmd") or None,
+                                  plan=state.get("test_plan") or None)
             if result.kind == "unavailable" and not result.runner:
-                # 仓库没有可识别的测试构建文件：改用编译/静态检查作为判据
+                # 基线仓库没有可识别的测试构建文件：改用编译/静态检查作为判据
                 result = execute_lint(ctx)
-            ok = result.ok
+            ok, reason = judge(result)
             kind = getattr(result, "kind", "unknown")
             log_text = result.summary(6000)
+            if reason:
+                log_text = f"{reason}\n{log_text}"
             self.emit("verify", ok=ok, kind=kind, log=log_text[:1200])
             sp.set(ok=ok, kind=kind)
+            run_info = {"log": log_text[:8000], "ok": ok, "kind": kind}
+            if reason:
+                run_info["reason"] = reason
             return {"last_test_ok": ok,
-                    "test_runs": [{"log": log_text[:8000], "ok": ok, "kind": kind}],
+                    "test_runs": [run_info],
                     "patch": getattr(self.sandbox, "diff", lambda: "")() or "",
                     "tokens": self._charge(state, log_text)}
 

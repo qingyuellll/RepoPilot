@@ -48,6 +48,7 @@ class RepoState(TypedDict, total=False):
 
     # 验证
     patch: str
+    test_plan: dict          # 基线阶段解析的测试命令，验证按它执行
     test_runs: Annotated[list[dict], operator.add]
     last_test_ok: bool | None
 
@@ -90,7 +91,7 @@ def initial_state(run_id: str, repo: str, issue: str, test_cmd: str,
         pending_action={}, pending_actions=[], pending_action_id="",
         pending_patch="", pending_files=[],
         apply_error="", no_patch_streak=0, give_up="",
-        patch="", test_runs=[], last_test_ok=None,
+        patch="", test_plan={}, test_runs=[], last_test_ok=None,
         notes=[], retries=0,
         stage="locate", steps=0, tokens=0, started_at=time.time(),
         approved=False, status="running", error="",

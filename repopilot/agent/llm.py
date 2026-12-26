@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from ..config import Settings
 from ..logging import get_logger
-from ..textutil import est_tokens
+from ..textutil import est_tokens, normalize_patch
 
 log = get_logger("repopilot.llm")
 JSON_BLOCK = re.compile(r"```(?:json)?\s*([\s\S]*?)```")
@@ -50,9 +50,9 @@ def _extract_json(raw: str) -> dict[str, Any]:
         return {}
     diff_block = DIFF_BLOCK.search(raw)
     if diff_block and _looks_like_diff(diff_block.group(1)):
-        return {"patch": diff_block.group(1).strip()}
+        return {"patch": normalize_patch(diff_block.group(1))}
     if _looks_like_diff(raw):
-        return {"patch": raw}
+        return {"patch": normalize_patch(raw)}
     m = JSON_BLOCK.search(raw)
     if m:
         raw = m.group(1).strip()
@@ -64,9 +64,14 @@ def _extract_json(raw: str) -> dict[str, Any]:
             val, _ = decoder.raw_decode(raw, idx)
         except json.JSONDecodeError:
             continue
-        return val if isinstance(val, dict) else {"items": val}
+        if isinstance(val, dict):
+            patch = val.get("patch")
+            if isinstance(patch, str) and _looks_like_diff(patch):
+                val["patch"] = normalize_patch(patch)
+            return val
+        return {"items": val}
     if _looks_like_diff(raw):
-        return {"patch": raw}
+        return {"patch": normalize_patch(raw)}
     log.warning("LLM 响应无法解析为 JSON，已忽略前 200 字符：%s", raw[:200])
     return {}
 

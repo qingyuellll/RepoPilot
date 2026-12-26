@@ -20,9 +20,8 @@ async function proxy(req: NextRequest, ctx: Ctx): Promise<Response> {
   headers.delete("connection");
   if (TOKEN) headers.set("X-RepoPilot-Token", TOKEN);
 
-  const body = req.method === "GET" || req.method === "HEAD"
-    ? undefined
-    : await req.arrayBuffer();
+  // 文件夹上传可能有几百 MB，保持流式转发，避免代理把整个表单读进 Node 内存。
+  const body = req.method === "GET" || req.method === "HEAD" ? undefined : req.body;
 
   const upstream = await fetch(target, {
     method: req.method,
@@ -30,7 +29,8 @@ async function proxy(req: NextRequest, ctx: Ctx): Promise<Response> {
     body,
     cache: "no-store",
     redirect: "manual",
-  });
+    duplex: "half",
+  } as RequestInit & { duplex: "half" });
 
   const out = new Headers(upstream.headers);
   // fetch 已解压响应体；保留原 content-encoding/content-length 会让浏览器再次解码失败。
