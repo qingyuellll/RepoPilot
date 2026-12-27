@@ -61,6 +61,8 @@ _PROTECTED_NAMES = frozenset({
     "azure-pipelines.yaml", ".travis.yml", "appveyor.yml", "bitbucket-pipelines.yml",
     ".env", ".npmrc", ".pypirc", ".netrc", "credentials", "credentials.json",
     "id_rsa", "id_ed25519",
+    # 仓库根目录会抢先于标准库与站点包被导入的影子模块，写工具只修改源码。
+    "sitecustomize.py", "usercustomize.py", "pytest.py",
 })
 _PROTECTED_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 

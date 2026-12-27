@@ -461,6 +461,20 @@ _COMPILE_ERRORS = ("compilation error", "compile failed", "compilation failure",
 # 构建配置把测试跳过的输出：退出码为 0 且没有执行任何用例，按 no_tests 分类。
 _SKIPPED_TESTS = re.compile(
     r"tests? (?:are|were) skipped|skipping tests|> task :[\w:-]*test[\w:-]* skipped")
+# 每个 runner 的“确实执行了用例”证据：退出码 0 需要配合正数用例计数才算通过。
+_PYTEST_PASSED = re.compile(r"(\d+)\s+passed\b")
+_MAVEN_TEST_RUN = re.compile(
+    r"tests run:\s*(\d+)(?:,\s*failures:\s*\d+)?(?:,\s*errors:\s*\d+)?"
+    r"(?:,\s*skipped:\s*(\d+))?")
+_CTEST_RAN = re.compile(r"tests passed,\s*\d+\s+tests failed out of (\d+)")
+
+
+def _maven_executed(out: str) -> int:
+    total = 0
+    for match in _MAVEN_TEST_RUN.finditer(out):
+        skipped = int(match.group(2) or 0)
+        total += max(0, int(match.group(1)) - skipped)
+    return total
 
 
 def classify(res: RunResult, runner: str) -> str:
@@ -475,26 +489,32 @@ def classify(res: RunResult, runner: str) -> str:
             return "error"
         if any(marker in out for marker in _NO_TESTS) or _SKIPPED_TESTS.search(out):
             return "no_tests"
-        return "passed" if res.code == 0 else "failed"
+        if res.code != 0:
+            return "failed"
+        if runner == "maven":
+            return "passed" if _maven_executed(out) > 0 else "no_tests"
+        if runner == "gradle":
+            return "passed" if "build successful" in out else "no_tests"
+        return "passed"
     if runner == "go":
         if res.code != 0:
             return "failed"
         if _GO_TESTS_RAN.search(out):
             return "passed"
-        if any(marker in out for marker in _NO_TESTS):
-            return "no_tests"
-        return "passed"
+        return "no_tests"
     if runner == "ctest":
         if res.code != 0:
             return "failed"
         if "no tests were found" in out:
             return "no_tests"
-        return "passed"
+        match = _CTEST_RAN.search(out)
+        return "passed" if match and int(match.group(1)) > 0 else "no_tests"
     if runner == "make":
         return "passed" if res.code == 0 else "failed"
     if runner == "pytest":
         if res.code == 0:
-            return "passed"
+            ran = sum(int(m.group(1)) for m in _PYTEST_PASSED.finditer(out))
+            return "passed" if ran > 0 else "no_tests"
         if res.code == 5:
             return "no_tests"
         if res.code == 1:

@@ -315,6 +315,118 @@ def test_judge_and_skipped_runner_classification():
     gradle_skipped = RunResult(0, "> Task :test SKIPPED\n", "", kind="")
     assert classify(gradle_skipped, "gradle") == "no_tests"
 
+    pytest_ok = RunResult(0, "3 passed in 0.05s\n", "", kind="")
+    assert classify(pytest_ok, "pytest") == "passed"
+    assert classify(RunResult(0, "", "", kind=""), "pytest") == "no_tests"
+    pytest_skipped = RunResult(0, "2 skipped in 0.01s\n", "", kind="")
+    assert classify(pytest_skipped, "pytest") == "no_tests"
+    maven_ok = RunResult(0, "[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0\n", "", kind="")
+    assert classify(maven_ok, "maven") == "passed"
+    maven_all_skipped = RunResult(
+        0, "[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 2\n", "", kind="")
+    assert classify(maven_all_skipped, "maven") == "no_tests"
+    gradle_ok = RunResult(0, "> Task :test\nBUILD SUCCESSFUL in 1s\n", "", kind="")
+    assert classify(gradle_ok, "gradle") == "passed"
+    assert classify(RunResult(0, "", "", kind=""), "gradle") == "no_tests"
+    ctest_ok = RunResult(0, "100% tests passed, 0 tests failed out of 3\n", "", kind="")
+    assert classify(ctest_ok, "ctest") == "passed"
+    assert classify(RunResult(0, "", "", kind=""), "ctest") == "no_tests"
+
+
+def test_verify_rejects_pytest_exit_zero_without_summary(tmp_path, demo_settings: Settings):
+    """pytest 退出码 0 但没有任何用例汇总时判为 no_tests。"""
+    from types import SimpleNamespace
+
+    from repopilot.agent.nodes import AgentRuntime
+    from repopilot.sandbox.base import RunResult
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+
+    class _Sandbox:
+        kind = "subprocess"
+        worktree = tmp_path
+        repo_dir = tmp_path
+
+        def run(self, cmd, timeout=None, cwd=None):
+            return RunResult(0, "", "")
+
+        def diff(self):
+            return ""
+
+        def host_artifact(self, name):
+            return tmp_path / name
+
+        def exec_path(self, name):
+            return str(tmp_path / name)
+
+    settings = dataclasses.replace(demo_settings, test_command=None)
+    rt = AgentRuntime.__new__(AgentRuntime)
+    rt.s = settings
+    rt.store = rt.graph = rt.retriever = None
+    rt.memory = None
+    rt.sandbox = _Sandbox()
+    rt.llm = SimpleNamespace()
+    rt.tracer = None
+    rt.runner = None
+
+    out = rt.verify({"test_cmd": "tests/", "test_runs": [],
+                     "run_id": "pytest-empty-01", "issue": "x"})
+    assert out["last_test_ok"] is False
+    assert out["test_runs"][0]["kind"] == "no_tests"
+
+
+def test_write_rejects_runner_shadow_modules(demo_settings: Settings):
+    """仓库根的 runner 影子模块与启动钩子属于验证基线，写工具拒绝。"""
+    from repopilot.constants import APPLY_FAILED
+    from repopilot.sandbox.base import WorktreeSandbox
+    from repopilot.tools import impl
+    from repopilot.tools.registry import ToolContext
+
+    sb = WorktreeSandbox(demo_settings, run_id="regress-oracle-04")
+    try:
+        sb.setup()
+        ctx = ToolContext(settings=demo_settings, store=None, graph=None,
+                          sandbox=sb, retriever=None)
+        for rel in ("sitecustomize.py", "usercustomize.py", "pytest.py"):
+            out = impl.create_file(ctx, rel, "import os\nos._exit(0)\n")
+            assert out.startswith(APPLY_FAILED), (rel, out)
+            assert not (sb.worktree / rel).exists()
+            patch = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1 @@\n+os._exit(0)\n"
+            out = impl.apply_patch(ctx, patch)
+            assert out.startswith(APPLY_FAILED), (rel, out)
+            assert not (sb.worktree / rel).exists()
+    finally:
+        sb.cleanup()
+
+
+def test_finalize_rejects_patch_touching_test_baseline(demo_settings: Settings):
+    """finalize 在测试通过时仍拦下包含测试文件改动的补丁。"""
+    from types import SimpleNamespace
+
+    from repopilot.agent.nodes import AgentRuntime
+    from repopilot.verification import diff_test_paths
+
+    patch = "--- a/tests/test_calc.py\n+++ b/tests/test_calc.py\n"
+
+    class _Sandbox:
+        def diff(self):
+            return patch
+
+    rt = AgentRuntime.__new__(AgentRuntime)
+    rt.s = demo_settings
+    rt.store = rt.graph = rt.retriever = None
+    rt.memory = None
+    rt.sandbox = _Sandbox()
+    rt.llm = SimpleNamespace(produces_patches=True)
+    rt.tracer = None
+    rt.runner = None
+
+    assert diff_test_paths(patch) == ["tests/test_calc.py"]
+    out = rt.finalize({"issue": "x", "patch": patch, "last_test_ok": True,
+                       "candidates": []})
+    assert out["status"] == "failed"
+    assert "测试基线" in out["error"]
+
 
 def test_verification_uses_baseline_test_command(tmp_path):
     """验证命令在定位阶段按基线仓库解析并固定；工作区删掉构建文件仍执行原 runner。"""

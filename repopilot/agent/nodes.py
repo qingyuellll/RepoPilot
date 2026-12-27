@@ -35,7 +35,7 @@ from ..tools import registry as tools_reg
 from ..tools.impl import execute_lint, execute_test
 from ..tools.registry import ToolContext
 from ..tools.testcmd import detect_project, rel_worktree, resolve_test_command
-from ..verification import judge
+from ..verification import diff_test_paths, judge
 from . import prompts
 from .llm import LLM
 from .state import RepoState
@@ -469,6 +469,12 @@ class AgentRuntime:
             log_text = result.summary(6000)
             if reason:
                 log_text = f"{reason}\n{log_text}"
+            diff = getattr(self.sandbox, "diff", lambda: "")() or ""
+            changed_tests = diff_test_paths(diff)
+            if ok and changed_tests:
+                ok = False
+                reason = "补丁包含测试基线文件改动: " + ", ".join(changed_tests[:3])
+                log_text = f"{reason}\n{log_text}"
             self.emit("verify", ok=ok, kind=kind, log=log_text[:1200])
             sp.set(ok=ok, kind=kind)
             run_info = {"log": log_text[:8000], "ok": ok, "kind": kind}
@@ -476,7 +482,7 @@ class AgentRuntime:
                 run_info["reason"] = reason
             return {"last_test_ok": ok,
                     "test_runs": [run_info],
-                    "patch": getattr(self.sandbox, "diff", lambda: "")() or "",
+                    "patch": diff,
                     "tokens": self._charge(state, log_text)}
 
     # ---------------- ⑥ 反思（Reflexion） ----------------
@@ -526,8 +532,12 @@ class AgentRuntime:
             tested_ok = state.get("last_test_ok")
             llm_ready = bool(getattr(self.llm, "produces_patches", False))
             reason = ""
+            changed_tests = diff_test_paths(patch)
 
-            if patch and tested_ok:
+            if changed_tests:
+                status = RUN_FAILED
+                reason = "补丁包含测试基线文件改动: " + ", ".join(changed_tests[:3])
+            elif patch and tested_ok:
                 status = RUN_OK
                 self.memory.write(
                     f"{state['issue'][:100]} 的修复模式: 改动集中在 "

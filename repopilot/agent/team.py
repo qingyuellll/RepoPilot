@@ -22,7 +22,7 @@ from ..languages import group_paths_by_language, language_for_path, language_lab
 from ..logging import get_logger
 from ..tools import registry as tools_reg
 from ..tools.impl import execute_lint, execute_test
-from ..verification import judge
+from ..verification import diff_test_paths, judge
 from . import prompts
 from .nodes import WRITE_TOOLS, AgentRuntime, _clip_observation, _patch_files
 from .state import RepoState
@@ -309,6 +309,13 @@ class TeamAgent:
             kind = getattr(result, "kind", "unknown")
             log_text = result.summary(6000)
             if reason:
+                log_text = f"{reason}\n{log_text}"
+            sandbox = getattr(self.r, "sandbox", None)
+            diff = getattr(sandbox, "diff", lambda: "")() or ""
+            changed_tests = diff_test_paths(diff)
+            if ok and changed_tests:
+                ok = False
+                reason = "补丁包含测试基线文件改动: " + ", ".join(changed_tests[:3])
                 log_text = f"{reason}\n{log_text}"
             self.r.emit("verify", ok=ok, kind=kind, log=log_text[:800])
             if ok:

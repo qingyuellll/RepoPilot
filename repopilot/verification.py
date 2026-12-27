@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from .languages import is_test_path
@@ -12,10 +13,37 @@ from .languages import is_test_path
 if TYPE_CHECKING:
     from .sandbox.base import RunResult
 
+_DIFF_PATH = re.compile(r"^(?:---|\+\+\+)\s+(\S+)")
+_DIFF_GIT = re.compile(r"^diff --git a/(\S+) b/(\S+)")
+_RENAME = re.compile(r"^(?:rename|copy) (?:from|to) (.+)$")
+
 
 def is_test_baseline(rel: str) -> bool:
     """相对路径属于测试基线文件。"""
     return is_test_path(str(rel).replace("\\", "/"))
+
+
+def diff_test_paths(patch: str) -> list[str]:
+    """补丁中触及测试基线的路径，按出现顺序去重。"""
+    found: list[str] = []
+    for line in (patch or "").splitlines():
+        raw_paths: list[str] = []
+        match = _DIFF_PATH.match(line)
+        if match:
+            raw_paths.append(match.group(1))
+        match = _DIFF_GIT.match(line)
+        if match:
+            raw_paths.extend(match.groups())
+        match = _RENAME.match(line)
+        if match:
+            raw_paths.append(match.group(1).strip())
+        for raw in raw_paths:
+            if raw == "/dev/null":
+                continue
+            name = raw[2:] if raw.startswith(("a/", "b/")) else raw
+            if is_test_baseline(name) and name not in found:
+                found.append(name)
+    return found
 
 
 def judge(result: "RunResult") -> tuple[bool, str]:
