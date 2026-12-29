@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import re
-import time
 from dataclasses import dataclass
 
 from ..indexer.store import Store
@@ -96,9 +95,3 @@ class Mem0Lite:
             lines.append(f"- ({f.subject}) {f.content}")
         lines.append("</facts>")
         return "\n".join(lines)
-
-    def stale_hours(self) -> float:
-        rows = self.store.list_facts(limit=1)
-        if not rows:
-            return 0.0
-        return (time.time() - (rows[0]["updated"] or 0)) / 3600.0

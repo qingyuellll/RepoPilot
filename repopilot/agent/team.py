@@ -21,10 +21,9 @@ from ..constants import TOOL_ERROR
 from ..languages import group_paths_by_language, language_for_path, language_label
 from ..logging import get_logger
 from ..tools import registry as tools_reg
-from ..tools.impl import execute_lint, execute_test
-from ..verification import diff_test_paths, judge
 from . import prompts
-from .nodes import WRITE_TOOLS, AgentRuntime, _clip_observation, _patch_files
+from .nodes import (MAX_VERIFY_RETRIES, WRITE_TOOLS, AgentRuntime, _clip_observation,
+                    _patch_files)
 from .state import RepoState
 
 log = get_logger("repopilot.team")
@@ -90,7 +89,9 @@ class TeamAgent:
             plan = {"root_cause": data.get("root_cause", ""), "steps": steps}
             sp.set(steps=len(steps))
             self.r.emit("plan", plan=plan)
-            return {"stage": "code", "plan": plan, "tokens": self.r._charge(state, prompt)}
+            # 上下文只服务规划；计划节点结束后清空，checkpoint 只保留结论。
+            return {"stage": "code", "plan": plan, "tokens": self.r._charge(state, prompt),
+                    "_context": "", "_memory_block": ""}
 
     # ---------------- 编码专家：按语言分派子 agent ----------------
     def _language_plan(self, state: RepoState) -> list[tuple[str, list[str], list[dict]]]:
@@ -300,23 +301,9 @@ class TeamAgent:
     def reviewer(self, state: RepoState) -> dict:
         with self.r._span("team.review") as sp:
             self.r.emit("stage", stage="review")
-            ctx = self.r.tool_ctx(state)
-            result = execute_test(ctx, state.get("test_cmd") or None,
-                                  plan=state.get("test_plan") or None)
-            if result.kind == "unavailable" and not result.runner:
-                result = execute_lint(ctx)
-            ok, reason = judge(result)
-            kind = getattr(result, "kind", "unknown")
-            log_text = result.summary(6000)
-            if reason:
-                log_text = f"{reason}\n{log_text}"
-            sandbox = getattr(self.r, "sandbox", None)
-            diff = getattr(sandbox, "diff", lambda: "")() or ""
-            changed_tests = diff_test_paths(diff)
-            if ok and changed_tests:
-                ok = False
-                reason = "补丁包含测试基线文件改动: " + ", ".join(changed_tests[:3])
-                log_text = f"{reason}\n{log_text}"
+            outcome = self.r.evaluate_patch(state)
+            ok, kind, log_text = outcome["ok"], outcome["kind"], outcome["log"]
+            reason = outcome["reason"]
             self.r.emit("verify", ok=ok, kind=kind, log=log_text[:800])
             if ok:
                 sp.set(ok=True)
@@ -348,8 +335,8 @@ class TeamAgent:
             run_info = {"log": log_text[:8000], "ok": False, "kind": kind}
             if reason:
                 run_info["reason"] = reason
-            return {"stage": "code" if retries < 2 else "done", "last_test_ok": False,
-                    "notes": notes, "retries": retries,
+            return {"stage": "code" if retries < MAX_VERIFY_RETRIES else "done",
+                    "last_test_ok": False, "notes": notes, "retries": retries,
                     "test_runs": [run_info],
                     "tokens": self.r._charge(state, prompt + log_text)}
 

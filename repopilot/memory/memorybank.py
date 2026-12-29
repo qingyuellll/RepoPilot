@@ -24,6 +24,7 @@ class MemoryHit:
     text: str
     retention: float
     score: float
+    strength: float = 1.0
 
 
 class MemoryBank:
@@ -56,7 +57,8 @@ class MemoryBank:
         for r in ranked[: len(rows) - self.max_items]:
             self.store.delete_memory(r["id"])
 
-    def recall(self, query: str, k: int = 5, kind: str | None = None) -> list[MemoryHit]:
+    def recall(self, query: str, k: int = 5, kind: str | None = None,
+               reinforce: bool = True) -> list[MemoryHit]:
         k = max(0, int(k))
         if k == 0:
             return []
@@ -69,15 +71,17 @@ class MemoryBank:
                 continue
             ret = self._retention(row)
             score = rel * 0.7 + ret * 0.3
-            hits.append(MemoryHit(row["id"], row["kind"], row["text"], ret, score))
+            hits.append(MemoryHit(row["id"], row["kind"], row["text"], ret, score,
+                                  float(row["strength"] or 1.0)))
         hits.sort(key=lambda h: -h.score)
         top = hits[:k]
-        for h in top:                      # 被召回 → 强度提升（间隔重复）
-            self.store.touch_memory(h.id, min(3.0, h.retention + 0.35))
+        if reinforce:
+            for h in top:                  # 被召回 → 强度提升（间隔重复）
+                self.store.touch_memory(h.id, min(3.0, h.strength + 0.35))
         return top
 
-    def render(self, query: str, k: int = 4) -> str:
-        hits = self.recall(query, k=k)
+    def render(self, query: str, k: int = 4, reinforce: bool = True) -> str:
+        hits = self.recall(query, k=k, reinforce=reinforce)
         if not hits:
             return ""
         lines = ["<memory_bank>"]

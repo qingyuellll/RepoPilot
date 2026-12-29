@@ -9,14 +9,15 @@
 from __future__ import annotations
 
 import json
-import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Settings
-from ..constants import (RUN_FAILED, RUN_RUNNING, RUN_WAITING, TERMINAL_STATUSES)
+from ..constants import (RUN_ID_RE, RUN_FAILED, RUN_RUNNING, RUN_WAITING,
+                         TERMINAL_STATUSES)
 from ..indexer.graph import get_graph as get_code_graph
 from ..indexer.store import Store
 from ..logging import get_logger
@@ -30,7 +31,6 @@ from .nodes import AgentRuntime
 from .state import RepoState, initial_state
 
 log = get_logger("repopilot.agent")
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def make_checkpointer(db_path: Path):
@@ -66,6 +66,23 @@ def close_checkpointer(checkpointer) -> None:
             conn.close()
         except Exception as exc:  # noqa: BLE001
             log.warning("关闭 checkpoint 连接失败：%s", exc)
+
+
+def prune_patch_files(data_dir: Path, retention_days: int) -> int:
+    """删除超过保留期的补丁文件，与 run 保留期保持一致。"""
+    patch_dir = Path(data_dir) / "patches"
+    if not patch_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(1, retention_days) * 86_400
+    removed = 0
+    for path in patch_dir.glob("*.diff"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError as exc:
+            log.warning("删除过期补丁失败 %s：%s", path, exc)
+    return removed
 
 
 def build_graph(runtime: AgentRuntime, checkpointer=None,
@@ -112,7 +129,7 @@ class AgentRunner:
         self.store = Store(self.s.db_path)
         self.tracer = Tracer(self.s.trace_dir, otel_endpoint=self.s.otel_endpoint)
         self.retriever = Retriever(self.s, self.store, tracer=self.tracer)
-        self.code_graph = get_code_graph(self.store)
+        self.code_graph = get_code_graph(self.store, self.s)
         self.memory = MemoryBank(self.store, self.s.memorybank_half_life_h,
                                  max_items=self.s.memory_max_items)
         self.facts = Mem0Lite(self.store)
@@ -153,6 +170,7 @@ class AgentRunner:
     def _graph_for(self, run_id: str, on_event,
                    interrupt: bool = True) -> tuple[Any, AgentRuntime, Any]:
         runtime = None
+        ckpt = None
         try:
             runtime = self._make_runtime(run_id, on_event)
             ckpt = make_checkpointer(self.s.db_path)
@@ -164,6 +182,8 @@ class AgentRunner:
             gate = ["apply"] if (interrupt and self.s.require_approval) else None
             return build_graph(runtime, ckpt, gate), runtime, ckpt
         except Exception:
+            if ckpt is not None:
+                close_checkpointer(ckpt)
             if runtime is not None:
                 try:
                     runtime.sandbox.cleanup()
@@ -251,8 +271,12 @@ class AgentRunner:
                 self._cleanup(runtime, run_id)
             self._release(run_id)
 
-    def resume(self, run_id: str) -> tuple[str, RepoState]:
-        """审批通过后从断点继续（checkpoint 恢复，不重跑前面的节点）。"""
+    def resume(self, run_id: str, *, claimed: bool = False) -> tuple[str, RepoState]:
+        """审批通过后从断点继续（checkpoint 恢复，不重跑前面的节点）。
+
+        `claimed=True` 表示调用方已经原子地把状态从 waiting_approval 迁到 running
+        （HTTP 审批接口使用）；默认路径在恢复前自行完成这次条件迁移。
+        """
         if not RUN_ID_RE.match(run_id or ""):
             raise ValueError("run_id 非法")
         row = self.store.get_run(run_id)
@@ -261,10 +285,29 @@ class AgentRunner:
         status = row["status"]
         if status in TERMINAL_STATUSES:
             raise ValueError(f"run 已结束（{status}），不能恢复")
-        if status == RUN_RUNNING:
-            raise RuntimeError(f"run 正在执行: {run_id}")
+        if claimed:
+            if status != RUN_RUNNING:
+                raise ValueError(f"run 当前状态 {status} 不能按已批准恢复")
+        elif status != RUN_WAITING:
+            if status == RUN_RUNNING:
+                raise RuntimeError(f"run 正在执行: {run_id}")
+            raise ValueError(f"run 当前状态 {status} 不能恢复")
         if not self._acquire(run_id):
             raise RuntimeError(f"run 正在恢复: {run_id}")
+        if not claimed and not self.store.transition_run(run_id, RUN_WAITING, RUN_RUNNING):
+            self._release(run_id)
+            fresh = self.store.get_run(run_id)
+            now_status = fresh["status"] if fresh else ""
+            if now_status in TERMINAL_STATUSES:
+                raise ValueError(f"run 已结束（{now_status}），不能恢复")
+            raise RuntimeError(f"run 正在恢复: {run_id}")
+
+        trace_id = row["trace_id"] or ""
+        if trace_id:
+            self.tracer.use_trace(trace_id)
+        else:
+            trace_id = self.tracer.new_trace()
+            self.store.update_run(run_id, trace_id=trace_id)
 
         def on_event(type_: str, payload: dict) -> None:
             self.store.add_event(run_id, type_, payload)

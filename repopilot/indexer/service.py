@@ -34,6 +34,10 @@ class IndexService:
         self._last_report: dict = {}
 
     # ---------------- 单步 ----------------
+    def close(self) -> None:
+        """释放存储连接；status() 这类一次性调用结束后由调用方关闭。"""
+        self.builder.store.close()
+
     def step(self, force_full: bool = False) -> IndexReport:
         with self.tracer.span("indexer.step", force_full=force_full,
                               watch=self.s.index_watch_interval) as sp:
@@ -109,12 +113,17 @@ class IndexService:
             last_report = json.loads(raw) if raw else None
         except (TypeError, ValueError):
             last_report = None
+        # 常驻服务心跳有效时由服务负责文件增量，状态查询直接读取索引元数据。
+        fresh_window = max(2.0 * self.s.index_watch_interval, 10.0)
+        watch_active = heartbeat is not None and (time.time() - heartbeat) <= fresh_window
+        verify = self.builder.verify_from_meta() if watch_active else self.builder.verify()
         return {
             "index_version": store.get_meta("index_version"),
             "indexed_at": store.get_meta("indexed_at"),
             "heartbeat": heartbeat,
+            "watch_active": watch_active,
             "last_report": last_report,
-            "verify": self.builder.verify(),
+            "verify": verify,
         }
 
 

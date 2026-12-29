@@ -315,7 +315,7 @@ def _gradle_pattern(target: str) -> str:
     return pattern if "." in pattern else f"*{pattern}"
 
 
-def _go_args(target: str) -> tuple[str, list[str]]:
+def _go_args(ctx, target: str) -> tuple[str, list[str]]:
     value = target.strip()
     if not value or value == ".":
         return "./...", []
@@ -325,6 +325,9 @@ def _go_args(target: str) -> tuple[str, list[str]]:
         value = value.rsplit("/", 1)[0] if "/" in value else "."
         return (f"./{value}" if value not in (".", "") else "./..."), []
     if "/" not in value and not value.startswith("."):
+        # 裸词既可能是仓库内的包目录（如 svc），也可能是测试函数名（如 TestCheckout）。
+        if (repo_dir(ctx) / value).is_dir():
+            return f"./{value}", []
         return "./...", ["-run", f"^{value}$"]
     package = value if value.startswith("./") else f"./{value}"
     return package, []
@@ -369,7 +372,7 @@ def _argv_for(ctx, layout: ProjectLayout, target: str) -> list[str]:
             argv += ["--tests", pattern]
         return argv
     if runner == "go":
-        package, extra = _go_args(target)
+        package, extra = _go_args(ctx, target)
         return ["go", "test", "-count=1", *extra, package]
     if runner == "ctest":
         return _ctest_args(ctx, base, target)
@@ -392,7 +395,7 @@ def _command_from_template(ctx, template: str, target: str) -> TestCommand:
         if runner == "pytest":
             argv += ["--", target]
         elif runner == "go":
-            package, extra = _go_args(target)
+            package, extra = _go_args(ctx, target)
             argv += [*extra, package]
     layout = detect_project(ctx, target, prefer_runner=runner)
     base = layout.base if layout.marker else repo_dir(ctx)

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 from pathlib import Path
@@ -73,7 +74,9 @@ def eval_strategy(settings: Settings, cases: list[dict], strategy: str,
     """端到端：跑真实 agent + 沙箱测试。需要 LLM 才有意义，慢且贵，所以支持 limit。"""
     from ..agent.graph import AgentRunner
 
-    runner = AgentRunner(settings)
+    # 消融只比较单 agent 策略：人工审批与团队模式固定关闭，结果按 status=ok 判定通过。
+    eval_settings = dataclasses.replace(settings, require_approval=False, team_mode=False)
+    runner = AgentRunner(eval_settings)
     results: list[CaseResult] = []
     selected = cases[: max(1, limit)] if limit else cases
     for case in selected:
@@ -81,7 +84,7 @@ def eval_strategy(settings: Settings, cases: list[dict], strategy: str,
         try:
             _, final = runner.run(case["issue"], case.get("test_cmd", "tests/"),
                                   strategy=strategy)
-            passed = bool(final.get("last_test_ok"))
+            passed = final.get("status") == "ok"
             pred = [c["file"] for c in final.get("candidates", [])]
         except Exception as exc:  # noqa: BLE001
             passed, pred = False, []

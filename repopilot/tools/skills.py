@@ -15,20 +15,21 @@ from . import impl
 
 def skill_locate_issue(ctx: ToolContext, query: str) -> str:
     """一次拿到"该改哪 + 为什么 + 有多可信"：四路召回 + 图影响面 + SBFL。"""
-    parts: list[str] = []
-    parts.append(impl.search_repo(ctx, query))
-    files = [ln.split()[0].split(":")[0] for ln in parts[0].splitlines()[1:4] if ln.strip()]
-    for f in files[:2]:
-        sym = ctx.store.chunks_by_file(f)
-        if sym:
-            sid = sym[0]["symbol_id"]
-            parts.append(f"\n[影响面] {f}\n{ctx.graph.ego_summary(sid)}")
+    evs = ctx.retriever.search(query, k=6)
+    parts: list[str] = [impl.render_search(query, evs)]
+    # 同一批 Evidence 直接给出文件与符号，跳过从格式化文本反解析路径。
+    symbols_by_file: dict[str, str] = {}
+    for ev in evs:
+        if ev.file and ev.symbol_id:
+            symbols_by_file.setdefault(ev.file, ev.symbol_id)
+    for file, symbol_id in list(symbols_by_file.items())[:2]:
+        parts.append(f"\n[影响面] {file}\n{ctx.graph.ego_summary(symbol_id)}")
     if ctx.settings and ctx.sandbox is not None:
         parts.append("\n[SBFL]\n" + impl.sbfl_rank(ctx, ctx.state.get("test_target")))
     return "\n".join(parts)
 
 
-def skill_reproduce_bug(ctx: ToolContext, target: str = "tests/") -> str:
+def skill_reproduce_bug(ctx: ToolContext, target: str | None = None) -> str:
     """跑一次失败测试并把断言差异抽出来——Reflexion 的输入就靠它。"""
     out = impl.run_test(ctx, target)
     lines = [ln.strip() for ln in out.splitlines()

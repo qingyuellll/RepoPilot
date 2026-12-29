@@ -98,22 +98,27 @@ python -m repopilot.cli --repo examples/demo_repo serve --port 8000
 cd web && npm install && npm run dev     # http://localhost:3000
 ```
 
-要真正修代码，配 `.env` 里的 `REPOPILOT_LLM_API_KEY`（或 `OPENAI_API_KEY`），
-并把 `REPOPILOT_EMBED_PROVIDER=openai` 以获得更好的语义召回。
+要真正修代码，把 `.env.example` 复制到用户级位置（`~/.config/repopilot/.env`，Windows 为
+`%APPDATA%/repopilot/.env`）或通过 `REPOPILOT_ENV_FILE` 显式指定，再填写
+`REPOPILOT_LLM_API_KEY`（或 `OPENAI_API_KEY`），并把 `REPOPILOT_EMBED_PROVIDER=openai`
+以获得更好的语义召回（`REPOPILOT_EMBED_DIM` 同时决定 hash 维度与 OpenAI 请求的 `dimensions`）。
+目标仓库里的 `.env` 只在显式信任该仓库时读取。
 
 ### 配置与信任边界
 
-RepoPilot 会读取**用户级**配置文件，默认**不读目标仓库里的 `.env`**——仓库内容是不可信输入，
+RepoPilot 会读取**应用配置**与**用户级**配置文件，默认**不读目标仓库里的 `.env`**——仓库内容是不可信输入，
 一个恶意仓库可以借此覆盖 `REPOPILOT_SANDBOX=subprocess` 或把 API 地址指向别处。可信配置来源：
 
 1. 环境变量；
 2. `REPOPILOT_ENV_FILE` 显式指定的文件；
-3. `~/.config/repopilot/.env`（Windows: `%APPDATA%/repopilot/.env`）；
-4. 仅当显式加 `--trust-repo-env` 或 `REPOPILOT_TRUST_REPO_ENV=1` 时，才读取目标仓库的 `.env`。
+3. RepoPilot 源码根目录的 `.env`（目录内存在 `pyproject.toml` 时作为应用配置读取）；
+4. `~/.config/repopilot/.env`（Windows: `%APPDATA%/repopilot/.env`）；
+5. 仅当显式加 `--trust-repo-env` 或 `REPOPILOT_TRUST_REPO_ENV=1`（进程环境或可信配置文件）时，才读取目标仓库的 `.env`；其中密钥与地址类键始终跳过。
 
 服务端如设置 `REPOPILOT_API_TOKEN`，所有 `/api` 请求都必须带
 `X-RepoPilot-Token`（SSE 用 `?token=`，因为 EventSource 不能设置请求头）。
-前端对应配置 `NEXT_PUBLIC_REPOPILOT_TOKEN`。
+前端在 Next 服务端环境（`web/.env.local`）配置 `REPOPILOT_API` 与 `REPOPILOT_API_TOKEN`，
+由 `/api/proxy` 在服务端注入请求头。
 
 ---
 
@@ -124,7 +129,7 @@ RepoPilot 会读取**用户级**配置文件，默认**不读目标仓库里的 
 | `index [--full]` | 建索引；默认增量（按文件 sha1 diff） |
 | `verify` | `index_version` 一致性校验（工作区 vs 索引） |
 | `index-serve [--once]` | **独立进程**常驻：增量 + 定时全量 + 心跳 |
-| `ask "<issue>" --test ...` | 跑一次完整任务；失败返回退出码 1 |
+| `ask "<issue>" --test ...` | 跑一次完整任务；成功（`ok` / `no_change`）返回 0，未接入模型返回 3，其余失败返回 1 |
 | `serve --port 8000` | HTTP + SSE |
 | `eval --modes retrieval,tool,strategy` | 一键消融 + 出报告 |
 | `traces [trace_id]` | 列出 / 回放 span 树 |
@@ -136,12 +141,14 @@ RepoPilot 会读取**用户级**配置文件，默认**不读目标仓库里的 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 索引版本、计数、工具、模型、沙箱 |
+| GET/POST | `/api/workspaces` | 工作区列表 / 上传代码文件夹建立独立工作区（`?workspace=` 选择） |
 | GET/POST | `/api/index/status` `/api/index/rebuild` | 索引状态 / 重建 |
-| POST | `/api/runs` | 创建任务（后台线程执行） |
+| POST | `/api/runs` | 创建任务（后台线程执行，请求体可带 `workspace`） |
 | GET | `/api/runs/{id}` / `/api/runs` | 单次 / 列表 |
-| GET | `/api/runs/{id}/events?since=N` | **SSE 事件流**（断线用 Last-Event-ID 续） |
+| GET | `/api/runs/{id}/events?since=N` | **SSE 事件流**（断线用 `Last-Event-ID` 续，查询参数 `since` 与请求头取较大值） |
 | POST | `/api/runs/{id}/approve` | 仅 `waiting_approval` 可审批；从 checkpoint 恢复 |
 | GET | `/api/traces` / `/api/traces/{tid}` | trace 列表 / span 树回放 |
+| GET | `/api/tools` | 工具注册表 |
 | GET | `/api/memory` | 情节 + 事实记忆 |
 | GET/POST | `/api/eval/latest` `/api/eval/run` | 评测结果 / 触发消融（同一时间只允许一个评测） |
 
@@ -177,7 +184,7 @@ RepoPilot 会读取**用户级**配置文件，默认**不读目标仓库里的 
 | 向量 | OpenAI embeddings | HashEmbedder | 语义召回质量（链路不断） |
 | 模型 | ChatOpenAI | ScriptedLLM | 不会真的改代码，但定位与验证链路可跑 |
 | 沙箱 | Docker（无网/只读/三限） | subprocess（需显式 `REPOPILOT_SANDBOX=subprocess`） | 隔离强度（无网络/资源限制） |
-| 图 | Neo4j（必须显式配置 URI/用户/口令） | SQLite 边 + 内存 BFS | 超大规模查询性能 |
+| 图 | Neo4j（`REPOPILOT_GRAPH_BACKEND=neo4j`，URI/用户/口令缺一即启动报错） | SQLite 边 + 内存 BFS | 超大规模查询性能 |
 
 Neo4j 同步按仓库隔离，只替换本仓库的节点；没有默认口令，也不会清空整个数据库。
 

@@ -91,11 +91,3 @@ def index_lock(data_dir: Path, timeout: float = 60.0) -> Iterator[FileLock]:
     lock = FileLock(Path(data_dir) / "index.lock", timeout=timeout)
     with lock:
         yield lock
-
-
-@contextmanager
-def service_lock(data_dir: Path, timeout: float = 0.0) -> Iterator[FileLock]:
-    """常驻服务互斥。timeout=0 表示"已有服务就立刻失败"，不排队。"""
-    lock = FileLock(Path(data_dir) / "service.lock", timeout=timeout)
-    with lock:
-        yield lock

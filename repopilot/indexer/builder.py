@@ -26,7 +26,7 @@ from ..constants import FILE_PREFIX
 from ..locking import index_lock
 from ..logging import get_logger
 from ..languages import language_for_path
-from ..pathutil import is_test_path, iter_source_files
+from ..pathutil import iter_source_files
 from .embed import Embedder, get_embedder
 from .imports import ImportResolver
 from .models import Chunk, Edge, estimate_tokens
@@ -106,8 +106,7 @@ class IndexBuilder:
             try:
                 raw = path.read_bytes()
                 self.store.upsert_file(rel, hashlib.sha1(raw).hexdigest(), st.st_mtime,
-                                       st.st_size, is_test_path(rel),
-                                       language_for_path(rel) or "")
+                                       st.st_size, language_for_path(rel) or "")
             except OSError:
                 pass
             return 0, 0, "解析器无法处理该文件"
@@ -147,8 +146,8 @@ class IndexBuilder:
             refs.append((cls, base, "inherit"))
 
         self.store.add_file_bundle(
-            rel, pf.sha1, st.st_mtime, st.st_size, pf.is_test,
-            pf.symbols, refs, [m for _, m in pf.imports], chunks, self._vectors_for(chunks),
+            rel, pf.sha1, st.st_mtime, st.st_size,
+            pf.symbols, refs, [m for _, m in pf.imports], chunks, None,
             lang=pf.lang,
         )
         return len(pf.symbols), len(chunks), None
@@ -166,26 +165,9 @@ class IndexBuilder:
             tokens=estimate_tokens(body),
         )
 
-    def _vectors_for(self, chunks: list[Chunk]) -> list[tuple[str, int, bytes]]:
-        if not chunks:
-            return []
-        texts = [c.text[:2400] for c in chunks]
-        try:
-            mat = self.embedder.embed(texts)
-            if mat.ndim != 2 or mat.shape[0] != len(chunks):
-                raise ValueError(f"向量形状异常: {mat.shape}，期望 ({len(chunks)}, dim)")
-            dim = int(mat.shape[1])
-            if dim != int(self.embedder.dim):
-                raise ValueError(f"向量维度 {dim} 与 embedder 声明 {self.embedder.dim} 不一致")
-        except Exception as exc:  # noqa: BLE001 - 向量失败不能阻断文本索引
-            self._embed_failed = True
-            self._embed_error = f"{type(exc).__name__}: {str(exc)[:200]}"
-            log.warning("向量化失败，索引继续以无向量模式构建: %s", self._embed_error)
-            return []
-        return [(c.id, int(v.shape[0]), v.tobytes()) for c, v in zip(chunks, mat)]
-
     # ---------------- 向量补齐 ----------------
     def _embed_rows(self, chunks: list, report: IndexReport) -> None:
+        """按批向量化待补 chunk，全量重建与增量补齐共用同一条批处理路径。"""
         pending = list(chunks)
         vectors: list[tuple[str, int, bytes]] = []
         for i in range(0, len(pending), 256):
@@ -193,8 +175,10 @@ class IndexBuilder:
             texts = [c["text"][:2400] for c in batch]
             try:
                 mat = self.embedder.embed(texts)
-                if mat.ndim != 2 or mat.shape[0] != len(batch):
-                    raise ValueError(f"向量形状异常: {mat.shape}")
+                if (mat.ndim != 2 or mat.shape[0] != len(batch)
+                        or (len(batch) and int(mat.shape[1]) != int(self.embedder.dim))):
+                    raise ValueError(
+                        f"向量形状异常: {mat.shape}，期望 ({len(batch)}, {self.embedder.dim})")
                 vectors.extend((c["id"], int(v.shape[0]), v.tobytes()) for c, v in zip(batch, mat))
             except Exception as exc:  # noqa: BLE001
                 self._embed_failed = True
@@ -215,7 +199,6 @@ class IndexBuilder:
             # 模型或维度变化，旧向量全部失效。
             self.store.clear_vectors()
             report.warnings.append(f"向量模型签名由 {stored_sig or '未知'} 变为 {sig}，重建全部向量")
-        # 全量重建时每个文件刚写过向量；这里只确认覆盖，不重复调用模型。
         have = self.store.vector_chunk_ids()
         missing = [c for c in chunks if c["id"] not in have]
         if missing and not self._embed_failed:
@@ -298,15 +281,7 @@ class IndexBuilder:
 
     def _finalize(self, report: IndexReport, fresh: bool) -> IndexReport:
         report.edges = self._rebuild_edges()
-        if not self._embed_failed:
-            self._sync_vectors(report, fresh=fresh)
-        else:
-            st = self.store.stats()
-            self.store.set_meta("vector_status", "unavailable")
-            self.store.set_meta("vector_error", self._embed_error)
-            if st["chunks"] != st["vectors"]:
-                report.warnings.append(
-                    f"chunks({st['chunks']}) != vectors({st['vectors']})，向量暂不可用")
+        self._sync_vectors(report, fresh=fresh)
         st = self.store.stats()
         report.symbols = st["symbols"]
         report.chunks = st["chunks"]
@@ -347,29 +322,36 @@ class IndexBuilder:
         with index_lock(self.s.data_dir):
             return self._full_locked()
 
-    def _incremental_locked(self) -> IndexReport:
+    def _diff_scan(self, current: dict[str, tuple[float, int]],
+                   stored: dict) -> tuple[list[str], list[str], list[str]]:
+        """对比工作区扫描结果与索引记录，返回 (added, modified, deleted)。"""
+        added = [p for p in current if p not in stored]
+        deleted = [p for p in stored if p not in current]
+        maybe_modified = [p for p in current if p in stored and
+                          (abs(current[p][0] - (stored[p]["mtime"] or 0)) > 1e-6
+                           or current[p][1] != (stored[p]["size"] or -1))]
+        modified: list[str] = []
+        for rel in maybe_modified:
+            try:
+                raw = (self.s.repo_root / rel).read_bytes()
+            except OSError:
+                continue
+            if hashlib.sha1(raw).hexdigest() != stored[rel]["sha1"]:
+                modified.append(rel)
+        return added, modified, deleted
+
+    def _incremental_locked(self, current: dict[str, tuple[float, int]] | None = None,
+                            changes: tuple[list[str], list[str], list[str]] | None = None
+                            ) -> IndexReport:
         t0 = time.time()
         self._embed_failed = False
         self._embed_error = ""
         rep = IndexReport(mode="incremental")
         with self.store.batch():
-            current = self._scan()
+            if current is None:
+                current = self._scan()
             stored = self.store.file_rows()
-
-            added = [p for p in current if p not in stored]
-            deleted = [p for p in stored if p not in current]
-            maybe_modified = [p for p in current if p in stored and
-                              (abs(current[p][0] - (stored[p]["mtime"] or 0)) > 1e-6
-                               or current[p][1] != (stored[p]["size"] or -1))]
-
-            modified: list[str] = []
-            for rel in maybe_modified:
-                try:
-                    raw = (self.s.repo_root / rel).read_bytes()
-                except OSError:
-                    continue
-                if hashlib.sha1(raw).hexdigest() != stored[rel]["sha1"]:
-                    modified.append(rel)
+            added, modified, deleted = changes if changes is not None else self._diff_scan(current, stored)
 
             for rel in deleted:
                 self.store.delete_file_cascade(rel)
@@ -399,28 +381,9 @@ class IndexBuilder:
                 return rep
             return self._incremental_locked()
 
-    def verify(self) -> dict:
-        """index_version 一致性校验：索引与工作区是否同一状态。"""
-        current = self._scan()
-        stored = self.store.file_rows()
-        changed, missing, extra = [], [], []
-        for rel, (mtime, size) in current.items():
-            row = stored.get(rel)
-            if row is None:
-                missing.append(rel)
-                continue
-            if size != (row["size"] or -1) or abs(mtime - (row["mtime"] or 0)) > 1e-6:
-                try:
-                    raw = (self.s.repo_root / rel).read_bytes()
-                    if hashlib.sha1(raw).hexdigest() != row["sha1"]:
-                        changed.append(rel)
-                except OSError:
-                    pass
-        for rel in stored:
-            if rel not in current:
-                extra.append(rel)
+    def _verify_summary(self, *, files_ok: bool, changed: list[str], missing: list[str],
+                        extra: list[str], source: str) -> dict:
         st = self.store.stats()
-        files_ok = not (changed or missing or extra)
         vectors_ok = st["chunks"] == st["vectors"]
         vector_status = self.store.get_meta("vector_status", "") or ""
         degraded = vector_status == "unavailable"
@@ -432,6 +395,7 @@ class IndexBuilder:
             "vectors_ok": vectors_ok,
             "vector_status": vector_status,
             "compatible": compatible,
+            "source": source,
             "index_version": self.store.get_meta("index_version"),
             "indexed_at": self.store.get_meta("indexed_at"),
             "changed": changed[:20], "missing": missing[:20], "deleted": extra[:20],
@@ -441,20 +405,46 @@ class IndexBuilder:
             "embedder": self.embedder.signature,
         }
 
+    def verify(self) -> dict:
+        """index_version 一致性校验：扫描工作区并与索引记录对比。"""
+        current = self._scan()
+        stored = self.store.file_rows()
+        missing, changed, extra = self._diff_scan(current, stored)
+        return self._verify_summary(
+            files_ok=not (changed or missing or extra),
+            changed=changed, missing=missing, extra=extra, source="scan")
+
+    def verify_from_meta(self) -> dict:
+        """常驻索引服务心跳有效时的快速校验：文件一致性由服务周期增量负责。"""
+        return self._verify_summary(files_ok=True, changed=[], missing=[],
+                                    extra=[], source="service_watch")
+
     def ensure_index(self) -> IndexReport:
-        """查询前的守卫：版本不一致就先补索引。"""
-        if self.store.get_meta("index_version") is None:
-            return self.full_rebuild()
-        check = self.verify()
-        if not check["consistent"]:
-            return self.incremental()
-        rep = IndexReport(mode="noop", index_version=check["index_version"] or "")
-        rep.symbols = check["counts"]["symbols"]
-        rep.chunks = check["counts"]["chunks"]
-        rep.edges = check["counts"]["edges"]
-        rep.vectors = check["counts"]["vectors"]
-        rep.vector_status = check["vector_status"]
-        rep.build_signature = self.store.get_meta("build_signature", "") or ""
-        rep.backend = check["parser_backend"]
-        rep.embedder = check["embedder"]
-        return rep
+        """查询前的守卫：一次扫描完成校验与修复；索引一致时返回 noop 报告。"""
+        with index_lock(self.s.data_dir):
+            if self.store.get_meta("index_version") is None:
+                return self._full_locked()
+            current = self._scan()
+            stored = self.store.file_rows()
+            added, modified, deleted = self._diff_scan(current, stored)
+            st = self.store.stats()
+            vector_status = self.store.get_meta("vector_status", "") or ""
+            vectors_ok = st["chunks"] == st["vectors"]
+            compatible = self.store.get_meta("build_signature") == self._build_signature()
+            if not compatible:
+                log.info("解析器或向量模型变化，重建全量索引")
+                return self._full_locked()
+            if not (added or modified or deleted) and (vectors_ok or vector_status == "unavailable"):
+                rep = IndexReport(mode="noop",
+                                  index_version=self.store.get_meta("index_version") or "")
+                rep.symbols = st["symbols"]
+                rep.chunks = st["chunks"]
+                rep.edges = st["edges"]
+                rep.vectors = st["vectors"]
+                rep.vector_status = vector_status
+                rep.build_signature = self.store.get_meta("build_signature", "") or ""
+                rep.backend = ",".join(f"{lang}={backend}" for lang, backend
+                                       in sorted(parser_backends().items()))
+                rep.embedder = self.embedder.signature
+                return rep
+            return self._incremental_locked(current=current, changes=(added, modified, deleted))

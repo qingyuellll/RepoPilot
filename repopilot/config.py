@@ -30,9 +30,19 @@ _MEMORY_RE = re.compile(r"^[1-9][0-9]*(?:[kmg])?$", re.I)
 # 目标仓库 .env 即使被信任，也跳过密钥与地址类键：它们能把模型请求重定向或读取宿主密钥。
 _SECRET_KEY_RE = re.compile(
     r"(API_?KEY|ACCESS_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|"
-    r"PRIVATE_?KEY|BASE_?URL|PROXY)",
+    r"PRIVATE_?KEY|BASE_?URL|PROXY|NEO4J_)",
     re.I,
 )
+
+
+_APP_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _app_env_file() -> Path | None:
+    """源码运行时的应用根目录 .env；安装到 site-packages 后不存在该目录。"""
+    if (_APP_ROOT / "pyproject.toml").is_file() and (_APP_ROOT / ".env").is_file():
+        return _APP_ROOT / ".env"
+    return None
 
 
 def _env_file_candidates() -> list[Path]:
@@ -41,6 +51,9 @@ def _env_file_candidates() -> list[Path]:
     if explicit:
         out.append(Path(explicit).expanduser())
     else:
+        app_env = _app_env_file()
+        if app_env is not None:
+            out.append(app_env)
         out.append(Path.home() / ".config" / "repopilot" / ".env")
         appdata = os.environ.get("APPDATA")
         if appdata:
@@ -80,25 +93,30 @@ def _apply_trusted_env(values: dict[str, str], *, allow_sensitive: bool = True) 
         log.warning("目标仓库 .env 中 %s 个密钥/地址类变量已跳过", skipped)
 
 
-def _load_trusted_env(trust_repo_env: bool, repo_root: Path) -> list[str]:
+def _load_trusted_env(trust_repo_env: bool, repo_root: Path) -> tuple[list[str], bool]:
+    """加载可信用户级配置，再按最终 trust 开关决定是否读取目标仓库 .env。
+
+    用户级配置属于可信来源，其中的 REPOPILOT_TRUST_REPO_ENV 与进程环境变量同样有效。
+    """
     loaded: list[str] = []
     for path in _env_file_candidates():
         values = _read_env_file(path)
         if values:
             _apply_trusted_env(values)
             loaded.append(str(path))
+    trust = trust_repo_env or _bool("REPOPILOT_TRUST_REPO_ENV", False)
     repo_env = repo_root / ".env"
     if repo_env.is_file():
-        if trust_repo_env:
+        if trust:
             _apply_trusted_env(_read_env_file(repo_env), allow_sensitive=False)
             loaded.append(str(repo_env))
         else:
             log.warning(
                 "忽略仓库内 .env（%s）：仓库内容不可信。"
-                "如确认该仓库可信，设置 REPOPILOT_TRUST_REPO_ENV=1 或使用 --trust-repo-env。",
+                "确认该仓库可信后，设置 REPOPILOT_TRUST_REPO_ENV=1 或使用 --trust-repo-env。",
                 repo_env,
             )
-    return loaded
+    return loaded, trust
 
 
 def _str(key: str, default: str) -> str:
@@ -240,6 +258,12 @@ class Settings:
     team_mode: bool = False
     otel_endpoint: str | None = None
 
+    # ---- 图后端 ----
+    graph_backend: str = "sqlite"         # sqlite | neo4j
+    neo4j_uri: str | None = None
+    neo4j_user: str | None = None
+    neo4j_password: str | None = None
+
     # ---- HTTP API ----
     api_token: str | None = None
     cors_origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
@@ -308,6 +332,17 @@ class Settings:
             raise ValueError(f"REPOPILOT_SANDBOX_NETWORK 取值非法: {self.sandbox_network}（应为 none|host）")
         if self.embed_provider not in ("hash", "openai"):
             raise ValueError(f"REPOPILOT_EMBED_PROVIDER 取值非法: {self.embed_provider}（应为 hash|openai）")
+        if self.graph_backend not in ("sqlite", "neo4j"):
+            raise ValueError(f"REPOPILOT_GRAPH_BACKEND 取值非法: {self.graph_backend}（应为 sqlite|neo4j）")
+        if self.graph_backend == "neo4j":
+            missing = [key for key, value in (
+                ("NEO4J_URI", self.neo4j_uri),
+                ("NEO4J_USER", self.neo4j_user),
+                ("NEO4J_PASSWORD", self.neo4j_password),
+            ) if not value]
+            if missing:
+                raise ValueError(
+                    f"REPOPILOT_GRAPH_BACKEND=neo4j 需要同时配置: {', '.join(missing)}")
         if self.api_token is not None and len(self.api_token) < 16:
             raise ValueError("REPOPILOT_API_TOKEN 至少 16 个字符；留空由服务启动时生成")
         if self.repo_python is not None and not Path(self.repo_python).is_file():
@@ -336,8 +371,7 @@ class Settings:
         trust_repo_env: bool = False,
     ) -> "Settings":
         root = Path(repo_root or _str("REPOPILOT_REPO", ".")).expanduser().resolve()
-        trust = trust_repo_env or _bool("REPOPILOT_TRUST_REPO_ENV", False)
-        loaded = _load_trusted_env(trust, root)
+        loaded, trust = _load_trusted_env(trust_repo_env, root)
         dd = Path(data_dir or _str("REPOPILOT_DATA", str(root / ".repopilot"))).expanduser().resolve()
         git_root = _git_toplevel(root)
         repo_subdir = "."
@@ -385,6 +419,10 @@ class Settings:
             require_approval=_bool("REPOPILOT_REQUIRE_APPROVAL", False),
             team_mode=_bool("REPOPILOT_TEAM", False),
             otel_endpoint=_opt("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            graph_backend=_str("REPOPILOT_GRAPH_BACKEND", "sqlite").lower(),
+            neo4j_uri=_opt("NEO4J_URI"),
+            neo4j_user=_opt("NEO4J_USER"),
+            neo4j_password=_opt("NEO4J_PASSWORD"),
             api_token=_opt("REPOPILOT_API_TOKEN"),
             cors_origins=_origins("REPOPILOT_CORS_ORIGINS",
                                   ("http://localhost:3000", "http://127.0.0.1:3000")),

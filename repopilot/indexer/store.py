@@ -20,7 +20,7 @@ from typing import Any, Iterator
 from ..constants import TERMINAL_STATUSES
 from ..languages import language_for_path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 TERMINAL_RUN_SQL = "(" + ",".join(f"'{s}'" for s in sorted(TERMINAL_STATUSES)) + ")"
 
 SCHEMA = """
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS files (
   path TEXT PRIMARY KEY, sha1 TEXT NOT NULL, mtime REAL, size INTEGER,
-  is_test INTEGER DEFAULT 0, lang TEXT DEFAULT 'python'
+  lang TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS symbols (
@@ -119,13 +119,24 @@ class Store:
 
     @staticmethod
     def _migrate(c: sqlite3.Connection, version: int) -> None:
-        """schema v1 起 files.lang 固定写 python；v2 按后缀回填真实语言。"""
+        """v1 起 files.lang 固定写 python；v2 按后缀回填真实语言；v3 移除未使用的 is_test 列。"""
         if version < 2:
             rows = list(c.execute("SELECT path FROM files"))
             updates = [(lang, path) for (path,) in rows
                        if (lang := language_for_path(path)) is not None]
             if updates:
                 c.executemany("UPDATE files SET lang=? WHERE path=?", updates)
+        if version < 3:
+            cols = {row["name"] for row in c.execute("PRAGMA table_info(files)")}
+            if "is_test" in cols:
+                c.execute(
+                    "CREATE TABLE files_v3 (path TEXT PRIMARY KEY, sha1 TEXT NOT NULL, "
+                    "mtime REAL, size INTEGER, lang TEXT DEFAULT '')")
+                c.execute(
+                    "INSERT INTO files_v3(path,sha1,mtime,size,lang) "
+                    "SELECT path,sha1,mtime,size,lang FROM files")
+                c.execute("DROP TABLE files")
+                c.execute("ALTER TABLE files_v3 RENAME TO files")
 
     # ---------------- 连接 ----------------
     def _connect(self) -> sqlite3.Connection:
@@ -213,15 +224,14 @@ class Store:
         with self._conn() as c:
             return {r["path"]: r for r in c.execute("SELECT * FROM files")}
 
-    def upsert_file(self, path: str, sha1: str, mtime: float, size: int,
-                    is_test: bool, lang: str = "") -> None:
+    def upsert_file(self, path: str, sha1: str, mtime: float, size: int, lang: str = "") -> None:
         lang = lang or language_for_path(path) or "unknown"
         with self._lock, self._conn() as c:
             c.execute(
-                "INSERT INTO files(path,sha1,mtime,size,is_test,lang) VALUES(?,?,?,?,?,?) "
+                "INSERT INTO files(path,sha1,mtime,size,lang) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(path) DO UPDATE SET sha1=excluded.sha1,mtime=excluded.mtime,"
-                "size=excluded.size,is_test=excluded.is_test,lang=excluded.lang",
-                (path, sha1, mtime, size, int(is_test), lang),
+                "size=excluded.size,lang=excluded.lang",
+                (path, sha1, mtime, size, lang),
             )
 
     def delete_file_cascade(self, path: str) -> None:
@@ -241,22 +251,6 @@ class Store:
                 c.execute(f"DELETE FROM {t}")
 
     # ---------------- raw refs（派生边的源头） ----------------
-    def add_raw_refs(self, file: str, refs: list[tuple[str, str, str]]) -> None:
-        if not refs:
-            return
-        with self._lock, self._conn() as c:
-            c.executemany(
-                "INSERT OR REPLACE INTO raw_refs(file,caller,callee,kind) VALUES(?,?,?,?)",
-                [(file, caller, callee, kind) for caller, callee, kind in refs],
-            )
-
-    def add_file_imports(self, file: str, modules: list[str]) -> None:
-        if not modules:
-            return
-        with self._lock, self._conn() as c:
-            c.executemany("INSERT OR REPLACE INTO file_imports(file,module) VALUES(?,?)",
-                          [(file, m) for m in modules])
-
     def all_raw_refs(self) -> list[sqlite3.Row]:
         with self._conn() as c:
             return list(c.execute("SELECT * FROM raw_refs"))
@@ -265,7 +259,7 @@ class Store:
         with self._conn() as c:
             return list(c.execute("SELECT * FROM file_imports"))
 
-    def add_file_bundle(self, rel: str, sha1: str, mtime: float, size: int, is_test: bool,
+    def add_file_bundle(self, rel: str, sha1: str, mtime: float, size: int,
                         symbols: list, refs: list[tuple[str, str, str]], modules: list[str],
                         chunks: list, vectors: list[tuple[str, int, bytes]] | None = None,
                         lang: str = "") -> None:
@@ -293,10 +287,10 @@ class Store:
             if vectors:
                 c.executemany("INSERT OR REPLACE INTO vectors(chunk_id,dim,vec) VALUES(?,?,?)", vectors)
             c.execute(
-                "INSERT INTO files(path,sha1,mtime,size,is_test,lang) VALUES(?,?,?,?,?,?) "
+                "INSERT INTO files(path,sha1,mtime,size,lang) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(path) DO UPDATE SET sha1=excluded.sha1,mtime=excluded.mtime,"
-                "size=excluded.size,is_test=excluded.is_test,lang=excluded.lang",
-                (rel, sha1, mtime, size, int(is_test), lang),
+                "size=excluded.size,lang=excluded.lang",
+                (rel, sha1, mtime, size, lang),
             )
 
     def replace_edges(self, edges: list) -> None:
@@ -308,37 +302,6 @@ class Store:
             )
 
     # ---------------- symbols / edges / chunks ----------------
-    def add_symbols(self, syms: list) -> None:
-        if not syms:
-            return
-        with self._lock, self._conn() as c:
-            c.executemany(
-                "INSERT OR REPLACE INTO symbols(id,file,name,qualname,kind,start,\"end\",signature,docstring,parent) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                [(s.id, s.file, s.name, s.qualname, s.kind, s.start, s.end, s.signature, s.docstring, s.parent)
-                 for s in syms],
-            )
-
-    def add_edges(self, edges: list) -> None:
-        if not edges:
-            return
-        with self._lock, self._conn() as c:
-            c.executemany(
-                "INSERT OR REPLACE INTO edges(src,dst,type,confidence) VALUES(?,?,?,?)",
-                [(e.src, e.dst, e.type, e.confidence) for e in edges],
-            )
-
-    def add_chunks(self, chunks: list, vectors: list[tuple[str, int, bytes]] | None = None) -> None:
-        if not chunks:
-            return
-        with self._lock, self._conn() as c:
-            c.executemany(
-                "INSERT OR REPLACE INTO chunks(id,symbol_id,file,start,\"end\",text,tokens) VALUES(?,?,?,?,?,?,?)",
-                [(ch.id, ch.symbol_id, ch.file, ch.start, ch.end, ch.text, ch.tokens) for ch in chunks],
-            )
-            if vectors:
-                c.executemany("INSERT OR REPLACE INTO vectors(chunk_id,dim,vec) VALUES(?,?,?)", vectors)
-
     def all_symbols(self) -> list[sqlite3.Row]:
         with self._conn() as c:
             return list(c.execute("SELECT * FROM symbols"))
@@ -367,18 +330,6 @@ class Store:
     def all_chunks(self) -> list[sqlite3.Row]:
         with self._conn() as c:
             return list(c.execute("SELECT * FROM chunks ORDER BY file, start"))
-
-    def chunk_ids_by_symbols(self, sids: list[str]) -> list[str]:
-        if not sids:
-            return []
-        out: list[str] = []
-        with self._conn() as c:
-            for i in range(0, len(sids), 400):
-                batch = sids[i:i + 400]
-                q = ",".join("?" * len(batch))
-                out.extend(r["id"] for r in c.execute(
-                    f"SELECT id FROM chunks WHERE symbol_id IN ({q})", batch))
-        return out
 
     def chunk_map_by_symbols(self, sids: list[str]) -> dict[str, list[str]]:
         """批量取 symbol 到 chunk_ids 的映射，替代每个符号一次查询。"""
@@ -461,6 +412,14 @@ class Store:
         with self._lock, self._conn() as c:
             c.execute(f"UPDATE runs SET {cols} WHERE id=?", (*fields.values(), run_id))
 
+    def transition_run(self, run_id: str, from_status: str, to_status: str) -> bool:
+        """条件状态迁移（compare-and-set），多请求并发时只有一个调用返回 True。"""
+        with self._lock, self._conn() as c:
+            cur = c.execute(
+                "UPDATE runs SET status=?, updated=? WHERE id=? AND status=?",
+                (to_status, time.time(), run_id, from_status))
+            return cur.rowcount == 1
+
     def get_run(self, run_id: str) -> sqlite3.Row | None:
         with self._conn() as c:
             return c.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -535,11 +494,6 @@ class Store:
             c.execute("INSERT INTO facts(id,subject,content,source,created,updated) VALUES(?,?,?,?,?,?) "
                       "ON CONFLICT(id) DO UPDATE SET content=excluded.content,updated=excluded.updated",
                       (fid, subject, content, source, now, now))
-
-    def search_facts(self, subject: str, limit: int = 10) -> list[sqlite3.Row]:
-        limit = max(1, min(int(limit), 200))
-        with self._conn() as c:
-            return list(c.execute("SELECT * FROM facts WHERE subject=? LIMIT ?", (subject, limit)))
 
     def list_facts(self, limit: int = 200) -> list[sqlite3.Row]:
         limit = max(1, min(int(limit), 2_000))

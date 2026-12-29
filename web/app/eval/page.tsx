@@ -30,6 +30,7 @@ type Payload = {
 export default function EvalPage() {
   const [data, setData] = useState<Payload | null>(null);
   const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
 
   async function load() {
     try {
@@ -43,9 +44,22 @@ export default function EvalPage() {
 
   async function rerun() {
     setBusy(true);
+    setMessage("");
+    const previous = data?.generated_at ?? "";
     try {
       await jpost("/api/eval/run", { modes: ["retrieval", "tool", "strategy"] });
-      setTimeout(load, 3000);
+      setMessage("评测已启动，等待新报告生成…");
+      for (let i = 0; i < 60; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        const next = await jget<Payload>("/api/eval/latest");
+        if (next.generated_at && next.generated_at !== previous) {
+          setData(next);
+          setMessage("评测完成");
+          break;
+        }
+      }
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -69,6 +83,7 @@ export default function EvalPage() {
         <span className="mono" style={{ alignSelf: "center" }}>
           {data?.generated_at ? `上次生成 ${data.generated_at}` : "尚未生成"}
           {data?.cases != null ? ` · ${data.cases} 条用例` : ""}
+          {message ? ` · ${message}` : ""}
         </span>
       </div>
 

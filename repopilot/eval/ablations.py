@@ -1,10 +1,9 @@
 """消融实验：一条命令跑完全部对照组并出图。
 
-四组对照（缺一不可，否则简历上任何一个数字都站不住）：
+三组对照（缺一不可，否则简历上任何一个数字都站不住）：
   A 检索阶梯：vector → +bm25 → +symbol → +graph（+ 重排开关）
   B 工具路由：全量 schema vs 按 stage 注入的 token 成本
-  C 三策略：react / rewoo / rewoo_react / rewoo_react_reflexion
-  D SBFL 开关（仅在端到端模式下，由 `--sbfl` 控制）
+  C 策略对比：react / rewoo / rewoo_react / rewoo_react_reflexion
 """
 from __future__ import annotations
 
@@ -26,8 +25,7 @@ STRATEGIES = ["react", "rewoo", "rewoo_react", "rewoo_react_reflexion"]
 
 
 def _default_dataset(s: Settings) -> Path:
-    for cand in (s.repo_root / "eval_issues.jsonl", s.data_dir / "eval_issues.jsonl",
-                 Path(__file__).parent / "datasets" / "sample_issues.jsonl"):
+    for cand in (s.repo_root / "eval_issues.jsonl", s.data_dir / "eval_issues.jsonl"):
         if cand.exists():
             return cand
     return s.repo_root / "eval_issues.jsonl"

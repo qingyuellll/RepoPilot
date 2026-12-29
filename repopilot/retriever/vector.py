@@ -42,6 +42,7 @@ class VectorIndex:
                 return self
             ids: list[str] = []
             mat = np.zeros((0, self.embedder.dim), dtype=np.float32)
+            self._broken_reason = ""
             status = self.store.get_meta("vector_status", "") or ""
             if status != "unavailable":
                 raw_ids, blobs, dims = self.store.vectors_all()
@@ -72,10 +73,10 @@ class VectorIndex:
 
     def search(self, query: str, k: int = 20) -> list[tuple[str, float]]:
         self.load()
-        if not self.ids or self.mat.size == 0:
-            return []
         if self._broken_reason:
             raise RuntimeError(self._broken_reason)
+        if not self.ids or self.mat.size == 0:
+            return []
         q = self.embedder.embed([query])[0]
         if q.ndim != 1 or q.shape[0] != self.mat.shape[1]:
             raise RuntimeError(

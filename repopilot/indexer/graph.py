@@ -7,13 +7,15 @@ Neo4j 作为可选适配：需要时用 `Neo4jGraph`，接口一致。
 from __future__ import annotations
 
 import hashlib
-import os
 from collections import defaultdict, deque
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from ..constants import FILE_PREFIX
 from ..logging import get_logger
 from .store import Store
+
+if TYPE_CHECKING:
+    from ..config import Settings
 
 log = get_logger("repopilot.graph")
 
@@ -52,15 +54,6 @@ class CodeGraph:
 
     def label(self, node: str) -> str:
         return self._labels.get(node, node[:12])
-
-    def node_detail(self, node: str) -> dict:
-        if node.startswith(FILE_PREFIX):
-            return {"id": node, "kind": "file", "label": node[len(FILE_PREFIX):]}
-        row = self.store.symbol(node)
-        if not row:
-            return {"id": node, "kind": "unknown", "label": node}
-        return {"id": node, "kind": row["kind"], "label": row["qualname"],
-                "file": row["file"], "start": row["start"], "end": row["end"]}
 
     # ---------------- 查询 ----------------
     def neighbors(self, node: str, direction: str = "both",
@@ -184,16 +177,6 @@ class Neo4jGraph:
         self.driver = GraphDatabase.driver(uri, auth=(user, password))
         self.store: Store | None = None
 
-    @classmethod
-    def available(cls) -> bool:
-        if os.environ.get("REPOPILOT_GRAPH_BACKEND") != "neo4j":
-            return False
-        try:
-            import neo4j  # noqa: F401
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-
     @staticmethod
     def repo_key(store: Store) -> str:
         return hashlib.sha1(str(store.db_path).encode("utf-8")).hexdigest()[:16]
@@ -246,13 +229,14 @@ class Neo4jGraph:
         self.driver.close()
 
 
-def get_graph(store: Store):
-    if Neo4jGraph.available():
+def get_graph(store: Store, settings: "Settings | None" = None):
+    """按 Settings 选择图后端；Neo4j 不可用时告警并回落到 SQLite 图。"""
+    if settings is not None and settings.graph_backend == "neo4j":
         try:
             g = Neo4jGraph(
-                os.environ.get("NEO4J_URI", ""),
-                os.environ.get("NEO4J_USER", ""),
-                os.environ.get("NEO4J_PASSWORD", ""),
+                settings.neo4j_uri or "",
+                settings.neo4j_user or "",
+                settings.neo4j_password or "",
             )
             g.sync_from(store)
             return _Neo4jCompat(g, store)

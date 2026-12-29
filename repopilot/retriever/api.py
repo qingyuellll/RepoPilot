@@ -44,7 +44,7 @@ class Retriever:
         self.embedder = embedder or get_embedder(
             settings.embed_provider, settings.embed_dim, settings.embed_model,
             settings.llm_api_key, settings.llm_base_url)
-        self.graph = graph or get_graph(self.store)
+        self.graph = graph or get_graph(self.store, settings)
         self.symbol_route = SymbolRoute(self.store)
         self.graph_route = GraphRoute(self.store, self.graph)
         self.vector_index = VectorIndex(self.store, self.embedder)

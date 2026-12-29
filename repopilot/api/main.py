@@ -29,12 +29,12 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from ..agent.graph import AgentRunner
+from ..agent.graph import AgentRunner, prune_patch_files
 from ..config import Settings
-from ..constants import (RUN_QUEUED, RUN_RUNNING, RUN_WAITING,
-                         TERMINAL_STATUSES)
+from ..constants import (EVAL_MODES, ROUTES, RUN_ID_RE, RUN_QUEUED, RUN_RUNNING,
+                         RUN_WAITING, STRATEGIES, TERMINAL_STATUSES, TRACE_ID_RE)
 from ..indexer.builder import IndexBuilder
 from ..indexer.service import IndexService
 from ..indexer.store import Store
@@ -47,12 +47,7 @@ from ..tools.testcmd import clean_target, looks_like_command
 from ..trace import list_traces, prune_traces, read_trace
 
 log = get_logger("repopilot.api")
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 WORKSPACE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
-STRATEGIES = frozenset({"react", "rewoo", "rewoo_react", "rewoo_react_reflexion"})
-ROUTES = frozenset({"symbol", "bm25", "vector", "graph"})
-EVAL_MODES = frozenset({"retrieval", "tool", "strategy"})
 MAX_ISSUE_CHARS = 20_000
 MAX_UPLOAD_BYTES = 300 * 1024 * 1024
 MAX_UPLOAD_FILES = 8_000
@@ -71,14 +66,14 @@ class RunRequest(BaseModel):
     issue: str
     test_cmd: str = ""
     strategy: str = "rewoo_react_reflexion"
-    routes: list[str] = ["symbol", "bm25", "vector", "graph"]
+    routes: list[str] = Field(default_factory=lambda: ["symbol", "bm25", "vector", "graph"])
     repo: str | None = None
     workspace: str = "default"
 
 
 class EvalRequest(BaseModel):
     dataset: str | None = None
-    modes: list[str] = ["retrieval", "strategy"]
+    modes: list[str] = Field(default_factory=lambda: ["retrieval", "tool", "strategy"])
 
 
 def _under(path: Path, root: Path) -> bool:
@@ -233,15 +228,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return rt, row
         if ws_root.is_dir():
             for child in sorted(ws_root.iterdir(), key=lambda p: p.name):
-                if not child.is_dir():
+                meta = _load_ws_meta(child.name)
+                if meta is None:
                     continue
+                # 直接读库判断归属，只为命中的工作区装配 AgentRunner。
+                probe = Store(Path(meta["data"]) / "repopilot.db")
                 try:
-                    entry = workspace_entry(child.name)
-                except HTTPException:
-                    continue
-                row = entry["runner"].store.get_run(run_id)
-                if row:
-                    return entry["runner"], row
+                    found = probe.get_run(run_id)
+                finally:
+                    probe.close()
+                if found:
+                    entry = workspace_entry(meta["id"])
+                    return entry["runner"], entry["runner"].store.get_run(run_id) or found
         raise HTTPException(404, "run not found")
 
     try:
@@ -257,10 +255,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 runner().store.prune, s.retention_days, s.max_run_limit)
             traces = await asyncio.to_thread(
                 prune_traces, s.trace_dir, s.retention_days)
+            patches = await asyncio.to_thread(
+                prune_patch_files, s.data_dir, s.retention_days)
             worktrees = await asyncio.to_thread(cleanup_stale_worktrees, s)
-            if removed or traces or worktrees:
-                log.info("启动清理：删除 %s 条过期 run、%s 个旧 trace、%s 个过期 worktree",
-                         removed, traces, worktrees)
+            if removed or traces or patches or worktrees:
+                log.info("启动清理：删除 %s 条过期 run、%s 个旧 trace、%s 个旧补丁、%s 个过期 worktree",
+                         removed, traces, patches, worktrees)
         except Exception as exc:  # noqa: BLE001 - 清理失败不阻断服务启动
             log.warning("启动清理失败：%s", exc)
         yield
@@ -471,7 +471,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/index/status")
     def index_status(workspace: str = "default") -> dict:
         _, ws = select_runner(workspace)
-        return IndexService(ws).status()
+        svc = IndexService(ws)
+        try:
+            return svc.status()
+        finally:
+            svc.close()
 
     @app.post("/api/index/rebuild")
     def index_rebuild(incremental: bool = True, workspace: str = "default") -> dict:
@@ -554,7 +558,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rt, row = owner_of(run_id)
         if row["status"] != RUN_WAITING:
             raise HTTPException(409, f"当前状态 {row['status']} 不允许审批")
-        _spawn(lambda: rt.resume(run_id), f"resume-{run_id}", run_id=run_id, rt=rt)
+        if not rt.store.transition_run(run_id, RUN_WAITING, RUN_RUNNING):
+            raise HTTPException(409, "run 状态已变化，无法审批")
+        try:
+            _spawn(lambda: rt.resume(run_id, claimed=True), f"resume-{run_id}",
+                   run_id=run_id, rt=rt)
+        except Exception:
+            rt.store.transition_run(run_id, RUN_RUNNING, RUN_WAITING)
+            raise
         return {"run_id": run_id, "status": RUN_RUNNING}
 
     @app.get("/api/runs/{run_id}/events")
@@ -565,6 +576,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         async def stream():
             last = max(0, since)
+            # EventSource 断线重连时自动带 Last-Event-ID；取两者较大值续传。
+            resume_from = request.headers.get("last-event-id", "").strip()
+            if resume_from.isdigit():
+                last = max(last, int(resume_from))
             idle = 0
             while True:
                 # 客户端已断开就退出，避免长任务留下无限 sleep 的僵尸协程
@@ -644,7 +659,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "episodes": [dict(r) for r in rt.store.list_memories(limit=50)],
             "facts": [{"id": f.id, "subject": f.subject, "content": f.content}
                       for f in facts.get_all(50)],
-            "recall_demo": bank.render("测试 失败", k=3),
+            "recall_demo": bank.render("测试 失败", k=3, reinforce=False),
         }
 
     # ---------------- 评测 ----------------

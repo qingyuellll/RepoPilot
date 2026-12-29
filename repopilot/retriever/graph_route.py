@@ -43,8 +43,9 @@ class GraphRoute:
         top = scored[:k]
 
         out: list[tuple[str, float, str]] = []
+        rows = self.store.chunks_by_ids([cid for cid, _score, _ in top])
         for cid, score, _ in top:
-            row = self.store.chunks_by_ids([cid]).get(cid)
+            row = rows.get(cid)
             sid = row["symbol_id"] if row else ""
             path = self.graph.shortest_path(seed_symbols[0], sid, max_depth=depth + 2) if sid else None
             reason = "图扩展: " + self.graph.explain_path(path or [seed_symbols[0], sid])

@@ -13,14 +13,15 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 
+TEST_DIRS: tuple[str, ...] = ("test", "tests", "__tests__")
+
+
 @dataclass(frozen=True, slots=True)
 class LanguageSpec:
     name: str
     extensions: tuple[str, ...]
     tree_sitter_module: str | None = None
     test_name_patterns: tuple[re.Pattern[str], ...] = ()
-    test_dirs: tuple[str, ...] = ("test", "tests", "__tests__")
-    test_content_patterns: tuple[re.Pattern[str], ...] = ()
     line_comment: str = "//"
     block_comment: tuple[str, str] | None = ("/*", "*/")
     string_quotes: tuple[str, ...] = ('"', "'")
@@ -28,9 +29,6 @@ class LanguageSpec:
 
     def is_test_name(self, name: str) -> bool:
         return any(p.search(name) for p in self.test_name_patterns)
-
-    def is_test_content(self, text: str) -> bool:
-        return any(p.search(text) for p in self.test_content_patterns)
 
 
 LANGUAGES: dict[str, LanguageSpec] = {
@@ -43,8 +41,6 @@ LANGUAGES: dict[str, LanguageSpec] = {
             re.compile(r"^.*_test\.pyi?$"),
             re.compile(r"^conftest\.py$"),
         ),
-        test_dirs=("test", "tests", "__tests__"),
-        test_content_patterns=(re.compile(r"^[ \t]*def[ \t]+test_\w+", re.M),),
         line_comment="#",
         block_comment=None,
         string_quotes=('"""', "'''", '"', "'"),
@@ -59,11 +55,6 @@ LANGUAGES: dict[str, LanguageSpec] = {
             re.compile(r".*TestCase\.java$"),
             re.compile(r".*IT\.java$"),
         ),
-        test_content_patterns=(
-            re.compile(r"@Test\b"),
-            re.compile(r"org\.junit"),
-            re.compile(r"org\.testng"),
-        ),
         line_comment="//",
         block_comment=("/*", "*/"),
         string_quotes=('"""', '"', "'"),
@@ -76,7 +67,6 @@ LANGUAGES: dict[str, LanguageSpec] = {
             re.compile(r"^test_.*\.(?:c|h)$"),
             re.compile(r"^.*_test\.(?:c|h)$"),
         ),
-        test_content_patterns=(),
         line_comment="//",
         block_comment=("/*", "*/"),
         string_quotes=('"', "'"),
@@ -86,7 +76,6 @@ LANGUAGES: dict[str, LanguageSpec] = {
         extensions=(".go",),
         tree_sitter_module="tree_sitter_go",
         test_name_patterns=(re.compile(r"^.*_test\.go$"),),
-        test_content_patterns=(re.compile(r"^func[ \t]+Test\w+[ \t]*\(", re.M),),
         line_comment="//",
         block_comment=("/*", "*/"),
         string_quotes=('"', "'"),
@@ -113,29 +102,17 @@ def source_extensions() -> tuple[str, ...]:
     return SOURCE_EXTENSIONS
 
 
-def iter_language_specs() -> Iterator[LanguageSpec]:
-    return iter(LANGUAGES.values())
-
-
 def is_test_path(rel: str | Path) -> bool:
     """按目录约定与文件名约定识别测试文件，跨语言统一判断。"""
     p = Path(rel)
     parts = tuple(x.lower() for x in p.parts[:-1])
-    if any(part in ("test", "tests", "__tests__") for part in parts):
+    if any(part in TEST_DIRS for part in parts):
         return True
     name = p.name
     lang = language_for_path(p)
     if lang:
         return LANGUAGES[lang].is_test_name(name)
     return any(spec.is_test_name(name) for spec in LANGUAGES.values())
-
-
-def is_test_file(rel: str, text: str, lang: str) -> bool:
-    """路径约定优先，其次看内容里的测试标记。"""
-    if is_test_path(rel):
-        return True
-    spec = LANGUAGES.get(lang)
-    return bool(spec and spec.is_test_content(text))
 
 
 def iter_source_files(
@@ -188,10 +165,6 @@ def group_paths_by_language(paths: Iterable[str | Path]) -> dict[str, list[str]]
             continue
         groups.setdefault(lang, []).append(text)
     return groups
-
-
-def languages_of(paths: Iterable[str | Path]) -> list[str]:
-    return list(group_paths_by_language(paths))
 
 
 def module_aliases(rel: str, lang: str) -> set[str]:

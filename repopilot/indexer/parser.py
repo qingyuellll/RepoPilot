@@ -987,8 +987,5 @@ def parse_file(path: Path, root: Path) -> ParsedFile | None:
     rel = path.relative_to(root).as_posix()
     pf = parse_text(lang, text, rel)
     pf.sha1 = hashlib.sha1(raw).hexdigest()
-    from ..languages import is_test_file
-
-    pf.is_test = is_test_file(rel, text, lang)
     pf.lang = lang
     return pf

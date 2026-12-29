@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 from typing import Any
 
@@ -35,7 +34,7 @@ from ..tools import registry as tools_reg
 from ..tools.impl import execute_lint, execute_test
 from ..tools.registry import ToolContext
 from ..tools.testcmd import detect_project, rel_worktree, resolve_test_command
-from ..verification import diff_test_paths, judge
+from ..verification import diff_paths, diff_test_paths, judge
 from . import prompts
 from .llm import LLM
 from .state import RepoState
@@ -45,7 +44,6 @@ REFLEXION_STRATEGIES = frozenset({"rewoo_react_reflexion", "react_reflexion", "r
 NO_PATCH_GIVE_UP_STREAK = 2
 MAX_VERIFY_RETRIES = 2
 OBSERVATION_LIMIT = 4000
-_DIFF_PATH = re.compile(r"^(?:---|\+\+\+)\s+(\S+)")
 
 
 class _NullSpan:
@@ -73,19 +71,7 @@ def _clip_observation(text: str, limit: int = OBSERVATION_LIMIT) -> str:
 
 
 def _patch_files(patch: str) -> list[str]:
-    out: list[str] = []
-    for line in patch.splitlines():
-        m = _DIFF_PATH.match(line)
-        if not m:
-            continue
-        raw = m.group(1)
-        if raw == "/dev/null":
-            continue
-        if raw.startswith(("a/", "b/")):
-            raw = raw[2:]
-        if raw not in out:
-            out.append(raw)
-    return out[:40]
+    return diff_paths(patch)[:40]
 
 
 class AgentRuntime:
@@ -134,8 +120,13 @@ class AgentRuntime:
         return None
 
     def _charge(self, state: RepoState, fallback_text: str = "") -> int:
-        """一次 LLM 调用的真实 token；没有 usage 时用 fallback 估算。"""
-        n = int(getattr(self.llm, "last_tokens", 0) or 0)
+        """结算一次节点用量的 token。
+
+        紧跟在 LLM 调用后的结算消费模型返回的真实 usage；没有待结算的 LLM 用量时
+        （例如纯读取、验证节点）按文本长度估算。消费后清零保证同一次调用只计一次。
+        """
+        consume = getattr(self.llm, "consume_last_tokens", None)
+        n = int(consume() or 0) if callable(consume) else 0
         if n <= 0:
             n = est_tokens(fallback_text or "")
         return state.get("tokens", 0) + n
@@ -259,7 +250,9 @@ class AgentRuntime:
 
             sp.set(steps=len(plan["steps"]))
             self.emit("plan", plan=plan)
-            return {"stage": "act", "plan": plan, "step_idx": 0, "tokens": tokens}
+            # 上下文只服务规划；计划节点结束后清空，checkpoint 只保留结论。
+            return {"stage": "act", "plan": plan, "step_idx": 0, "tokens": tokens,
+                    "_context": "", "_memory_block": ""}
 
     # ---------------- ③ 执行（ReAct，读取 + 提出写操作） ----------------
     def _focus_file(self, state: RepoState, step_idx: int) -> str:
@@ -455,34 +448,43 @@ class AgentRuntime:
             return result
 
     # ---------------- ⑤ 验证 ----------------
+    def evaluate_patch(self, state: RepoState) -> dict[str, Any]:
+        """执行测试并判定补丁：单 agent 的 verify 与团队评审共用同一份判定逻辑。
+
+        返回 {ok, reason, kind, log, diff}；无构建系统时以编译/静态检查作为判据。
+        """
+        ctx = self.tool_ctx(state)
+        result = execute_test(ctx, state.get("test_cmd") or None,
+                              plan=state.get("test_plan") or None)
+        if result.kind == "unavailable" and not result.runner:
+            # 基线仓库没有可识别的测试构建文件：改用编译/静态检查作为判据
+            result = execute_lint(ctx)
+        ok, reason = judge(result)
+        kind = getattr(result, "kind", "unknown")
+        log_text = result.summary(6000)
+        if reason:
+            log_text = f"{reason}\n{log_text}"
+        diff = getattr(self.sandbox, "diff", lambda: "")() or ""
+        changed_tests = diff_test_paths(diff)
+        if ok and changed_tests:
+            ok = False
+            reason = "补丁包含测试基线文件改动: " + ", ".join(changed_tests[:3])
+            log_text = f"{reason}\n{log_text}"
+        return {"ok": ok, "reason": reason, "kind": kind, "log": log_text, "diff": diff}
+
     def verify(self, state: RepoState) -> dict:
         with self._span("agent.verify") as sp:
             self.emit("stage", stage="verify")
-            ctx = self.tool_ctx(state)
-            result = execute_test(ctx, state.get("test_cmd") or None,
-                                  plan=state.get("test_plan") or None)
-            if result.kind == "unavailable" and not result.runner:
-                # 基线仓库没有可识别的测试构建文件：改用编译/静态检查作为判据
-                result = execute_lint(ctx)
-            ok, reason = judge(result)
-            kind = getattr(result, "kind", "unknown")
-            log_text = result.summary(6000)
-            if reason:
-                log_text = f"{reason}\n{log_text}"
-            diff = getattr(self.sandbox, "diff", lambda: "")() or ""
-            changed_tests = diff_test_paths(diff)
-            if ok and changed_tests:
-                ok = False
-                reason = "补丁包含测试基线文件改动: " + ", ".join(changed_tests[:3])
-                log_text = f"{reason}\n{log_text}"
+            outcome = self.evaluate_patch(state)
+            ok, kind, log_text = outcome["ok"], outcome["kind"], outcome["log"]
             self.emit("verify", ok=ok, kind=kind, log=log_text[:1200])
             sp.set(ok=ok, kind=kind)
             run_info = {"log": log_text[:8000], "ok": ok, "kind": kind}
-            if reason:
-                run_info["reason"] = reason
+            if outcome["reason"]:
+                run_info["reason"] = outcome["reason"]
             return {"last_test_ok": ok,
                     "test_runs": [run_info],
-                    "patch": diff,
+                    "patch": outcome["diff"],
                     "tokens": self._charge(state, log_text)}
 
     # ---------------- ⑥ 反思（Reflexion） ----------------

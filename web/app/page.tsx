@@ -45,12 +45,14 @@ type IndexStatus = {
   index_version: string | null;
   indexed_at: string | null;
   heartbeat: number | null;
+  watch_active?: boolean;
   last_report: Record<string, unknown> | null;
   verify: {
     consistent?: boolean;
     files_ok?: boolean;
     vectors_ok?: boolean;
     vector_status?: string;
+    source?: string;
     parser_backend?: string;
     counts?: Record<string, number>;
     changed?: string[];
@@ -155,17 +157,21 @@ export default function HomePage() {
 
   const refreshHealth = useCallback(async (ws: string) => {
     try {
-      const [h, st] = await Promise.all([
-        jget<Health>(withWorkspace("/api/health", ws)),
-        jget<IndexStatus>(withWorkspace("/api/index/status", ws)),
-      ]);
+      const h = await jget<Health>(withWorkspace("/api/health", ws));
       setHealth(h);
-      setIndexStatus(st);
       setWorkspaces(h.workspaces ?? []);
       setHealthError("");
     } catch (e) {
       setHealthError(String(e));
       if (ws !== "default") setWorkspace("default");
+    }
+  }, []);
+
+  const refreshStatus = useCallback(async (ws: string) => {
+    try {
+      setIndexStatus(await jget<IndexStatus>(withWorkspace("/api/index/status", ws)));
+    } catch {
+      setIndexStatus(null);
     }
   }, []);
 
@@ -178,13 +184,17 @@ export default function HomePage() {
     window.localStorage.setItem("repopilot.workspace", workspace);
     refreshRuns(workspace);
     refreshHealth(workspace);
+    refreshStatus(workspace);
     const t = setInterval(() => refreshRuns(workspace), 4000);
     const h = setInterval(() => refreshHealth(workspace), 15000);
+    // 索引状态会触发工作区校验扫描，单独按分钟级刷新。
+    const s = setInterval(() => refreshStatus(workspace), 60000);
     return () => {
       clearInterval(t);
       clearInterval(h);
+      clearInterval(s);
     };
-  }, [workspace, refreshRuns, refreshHealth]);
+  }, [workspace, refreshRuns, refreshHealth, refreshStatus]);
 
   async function rebuildIndex() {
     setRebuilding(true);
@@ -200,6 +210,7 @@ export default function HomePage() {
           `耗时 ${Number(rep.duration_ms ?? 0).toFixed(0)}ms`
       );
       await refreshHealth(workspace);
+      await refreshStatus(workspace);
     } catch (e) {
       setRebuildMsg(String(e));
     } finally {
@@ -268,7 +279,11 @@ export default function HomePage() {
           (d.index_error ? `；索引错误：${d.index_error}` : "") +
           (d.workspace.skipped ? `；跳过 ${d.workspace.skipped} 个缓存/超限条目` : "")
       );
-      await Promise.all([refreshHealth(d.workspace.id), refreshRuns(d.workspace.id)]);
+      await Promise.all([
+        refreshHealth(d.workspace.id),
+        refreshStatus(d.workspace.id),
+        refreshRuns(d.workspace.id),
+      ]);
     } catch (e) {
       setUploadErr(e instanceof Error ? e.message : String(e));
     } finally {

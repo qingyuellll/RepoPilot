@@ -411,12 +411,6 @@ class WorktreeSandbox:
             return ""
         return out
 
-    def untracked(self) -> list[str]:
-        if not self.repo_dir.exists():
-            return []
-        code, out, _ = _git(self.repo_dir, "ls-files", "-o", "--exclude-standard", "--", ".")
-        return [ln for ln in out.splitlines() if ln.strip()] if code == 0 else []
-
     def reset(self) -> None:
         if not self.repo_dir.exists():
             return
@@ -544,9 +538,6 @@ class DockerSandbox(WorktreeSandbox):
                            env=_safe_env(), timeout=15)
             res.err = (res.err or "") + "\ndocker 容器已强制删除"
         return res
-
-    def run_python(self, module: str, *args: str, timeout: int | None = None) -> RunResult:
-        return self.run(["python", "-m", module, *args], timeout=timeout)
 
     def cleanup(self) -> None:
         for name in self._containers:

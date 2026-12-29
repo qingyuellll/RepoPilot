@@ -7,15 +7,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 
 from .config import Settings
-
-TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-STRATEGIES = frozenset({"react", "rewoo", "rewoo_react", "rewoo_react_reflexion"})
-ROUTES = frozenset({"symbol", "bm25", "vector", "graph"})
-EVAL_MODES = frozenset({"retrieval", "tool", "strategy"})
+from .constants import EVAL_MODES, ROUTES, STRATEGIES, TRACE_ID_RE
 
 
 def _settings(a: argparse.Namespace) -> Settings:
@@ -151,7 +146,7 @@ def cmd_memory(a: argparse.Namespace) -> int:
             print(f"  ({f.subject}) {f.content}")
         if a.query:
             print("\n== recall ==")
-            print(bank.render(a.query, k=5))
+            print(bank.render(a.query, k=5, reinforce=False))
     finally:
         store.close()
     return 0
@@ -199,7 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ask", help="跑一次任务")
     p.add_argument("issue")
     p.add_argument("--test", default="",
-                   help="测试目标或完整命令；留空按构建文件自动选择（pytest/Maven/Gradle/go test）")
+                   help="测试目标或完整命令；留空按构建文件自动选择（pytest/Maven/Gradle/go test/CTest/Make）")
     p.add_argument("--strategy", default="rewoo_react_reflexion")
     p.add_argument("--routes", default="symbol,bm25,vector,graph")
     p.add_argument("--team", action="store_true", help="多 Agent 团队协作模式（Supervisor + 专家）")

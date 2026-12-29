@@ -66,7 +66,6 @@ class ParsedFile:
     imports: list[tuple[str, str]] = field(default_factory=list)   # (src_file, module)
     calls: list[tuple[str, str]] = field(default_factory=list)     # (caller_label, callee_name)
     inherits: list[tuple[str, str]] = field(default_factory=list)  # (class_name, base_name)
-    is_test: bool = False
     text: str = ""
 
 

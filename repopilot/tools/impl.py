@@ -31,7 +31,7 @@ from ..pathutil import (INTERNAL_DIRS, INTERNAL_FILES, is_internal_rel, is_test_
                         iter_source_files, resolve_under)
 from ..sandbox.base import RunResult, _safe_env
 from ..textutil import normalize_patch
-from ..verification import is_test_baseline
+from ..verification import diff_paths, is_test_baseline
 from .testcmd import (PYTEST_ISOLATION, TestCommand, UnsupportedRepo, classify,
                       clean_target, looks_like_command, py_module as _py,
                       resolve_lint_command, resolve_test_command)
@@ -46,9 +46,6 @@ log = get_logger("repopilot.tools")
 
 
 TRACEBACK_FRAME = re.compile(r'File "([^"]+)", line (\d+), in (\S+)')
-_DIFF_PATH = re.compile(r"^(?:---|\+\+\+)\s+(\S+)")
-_DIFF_GIT = re.compile(r"^diff --git a/(\S+) b/(\S+)")
-_RENAME = re.compile(r"^(?:rename|copy) (?:from|to) (.+)$")
 _MAX_READ_BYTES = 4_000_000
 _MAX_GREP_BYTES = 2_000_000
 _TOTAL_GREP_BYTES = 32_000_000
@@ -335,8 +332,8 @@ def get_call_graph(ctx: ToolContext, symbol: str, depth: int = 1) -> str:
     return "\n".join(out)
 
 
-def search_repo(ctx: ToolContext, query: str) -> str:
-    evs = ctx.retriever.search(query, k=6)
+def render_search(query: str, evs) -> str:
+    """把检索结果格式化为 ACI 文本，供 search_repo 与组合技能共用。"""
     if not evs:
         return f"[no hit] {query}"
     lines = [f"query: {query}  （命中 {len(evs)} 条，按融合分排序）"]
@@ -347,6 +344,10 @@ def search_repo(ctx: ToolContext, query: str) -> str:
         first = (e.text or "").splitlines()[0][:120] if e.text else ""
         lines.append(f"     sig: {first}")
     return "\n".join(lines)
+
+
+def search_repo(ctx: ToolContext, query: str) -> str:
+    return render_search(query, ctx.retriever.search(query, k=6))
 
 
 def get_diff(ctx: ToolContext) -> str:
@@ -423,7 +424,7 @@ def sbfl_rank(ctx: ToolContext, test_target: str | None = None) -> str:
         return f"[error] {exc}"
     if project.runner != "pytest":
         return (f"[sbfl] 该仓库的测试 runner 是 {project.runner or '未知'}，"
-                "频谱定位依赖 Python coverage。请用 execute_test 的失败输出与 grep_symbol 定位。")
+                "频谱定位依赖 Python coverage。请用 run_test 的失败输出与 grep_symbol 定位。")
     _restore_test_baseline(ctx)
     # 命令模板里的完整命令不当作 pytest 目标；此时跑全量测试采集覆盖率。
     target = "" if looks_like_command(test_target or "") else _target(ctx, test_target)
@@ -492,36 +493,20 @@ def sbfl_rank(ctx: ToolContext, test_target: str | None = None) -> str:
 
 # ---------------------------------------------------------------- 写
 def patch_paths(patch: str) -> list[str]:
-    """补丁涉及的路径，保持出现顺序并跳过 /dev/null。"""
-    paths: list[str] = []
-    for line in patch.splitlines():
-        m = _DIFF_PATH.match(line)
-        if m:
-            paths.append(m.group(1))
-        m = _DIFF_GIT.match(line)
-        if m:
-            paths.extend(m.groups())
-        m = _RENAME.match(line)
-        if m:
-            paths.append(m.group(1).strip())
-    return [raw for raw in paths if raw != "/dev/null"]
+    """补丁涉及的路径：统一由 verification.diff_paths 解析，顺序去重并跳过 /dev/null。"""
+    return diff_paths(patch)
 
 
 def _validate_patch_paths(patch: str) -> str | None:
     """返回错误信息；None 表示路径全部合法。"""
-    for raw in patch_paths(patch):
-        if raw == "/dev/null":
-            continue
-        if raw.startswith('"') or raw.startswith("'"):
-            return f"补丁路径不支持引号形式: {raw}"
-        name = raw
-        if name.startswith("a/") or name.startswith("b/"):
-            name = name[2:]
+    for name in patch_paths(patch):
+        if name.startswith(('"', "'")):
+            return f"补丁路径不支持引号形式: {name}"
         p = Path(name)
         if p.is_absolute() or ".." in p.parts:
-            return f"补丁包含越界路径: {raw}"
+            return f"补丁包含越界路径: {name}"
         if is_internal_rel(p) or p.name in INTERNAL_FILES:
-            return f"补丁试图修改内部路径: {raw}"
+            return f"补丁试图修改内部路径: {name}"
         if "\x00" in name:
             return "补丁路径包含空字节"
         blocked = _protected_path(name)

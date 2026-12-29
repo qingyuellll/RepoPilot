@@ -91,10 +91,14 @@ class Tracer:
         path = self.out_dir / f"{tid}.jsonl"
         path.touch()
         with self._lock:
-            (self.out_dir / "index.jsonl").open("a", encoding="utf-8").write(
-                json.dumps({"trace_id": tid, "start_ns": time.time_ns()}) + "\n"
-            )
+            with (self.out_dir / "index.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"trace_id": tid, "start_ns": time.time_ns()}) + "\n")
         return tid
+
+    def use_trace(self, trace_id: str) -> None:
+        """在当前线程绑定已有 trace，用于审批恢复等跨线程续写同一条轨迹。"""
+        _local.trace_id = trace_id
+        _local.stack = []
 
     @property
     def trace_id(self) -> str:
@@ -135,21 +139,41 @@ class Tracer:
                 pass
 
 
+_OTLP_EXPORT = None
+_OTLP_TRIED = False
+
+
 def _try_otlp():
+    global _OTLP_EXPORT, _OTLP_TRIED
+    if _OTLP_TRIED:
+        return _OTLP_EXPORT
+    _OTLP_TRIED = True
     try:
         from opentelemetry import trace as ot
-
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    except Exception as exc:  # noqa: BLE001 - 缺 SDK 或导出器时保留 JSONL
+        log.warning(
+            "OpenTelemetry 导出不可用（需要 opentelemetry-sdk 与 opentelemetry-exporter-otlp），span 仅落盘 JSONL：%s",
+            exc)
+        return None
+    try:
+        provider = TracerProvider()
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+        ot.set_tracer_provider(provider)
         tracer = ot.get_tracer("repopilot")
 
         def export(d: dict[str, Any]) -> None:
-            with tracer.start_as_current_span(d["name"]) as s:
-                for k, v in d.get("attributes", {}).items():
-                    s.set_attribute(k, str(v)[:256])
+            attrs = {k: str(v)[:256] for k, v in (d.get("attributes") or {}).items()}
+            span = tracer.start_span(d["name"], start_time=d.get("start_ns"), attributes=attrs)
+            span.end(end_time=d.get("end_ns"))
 
-        return export
+        _OTLP_EXPORT = export
     except Exception as exc:  # noqa: BLE001
-        log.warning("OpenTelemetry 导出不可用，span 仅落盘 JSONL：%s", exc)
-        return None
+        log.warning("OpenTelemetry 导出初始化失败，span 仅落盘 JSONL：%s", exc)
+        _OTLP_EXPORT = None
+    return _OTLP_EXPORT
 
 
 def read_trace(path: str | Path, max_spans: int = 50_000) -> list[dict[str, Any]]:

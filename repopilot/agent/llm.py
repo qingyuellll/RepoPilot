@@ -31,6 +31,7 @@ class LLM(Protocol):
     def tokens_used(self) -> int: ...
     @property
     def last_tokens(self) -> int: ...
+    def consume_last_tokens(self) -> int: ...
 
 
 def _looks_like_diff(text: str) -> bool:
@@ -125,6 +126,12 @@ class OpenAILLM:
         """最近一次调用的 token 数。并发 run 各自线程读取，不会把别人的用量算进来。"""
         return int(getattr(self._local, "last", 0) or 0)
 
+    def consume_last_tokens(self) -> int:
+        """读取并清零最近一次调用用量，保证每次 LLM 调用只计费一次。"""
+        n = self.last_tokens
+        self._local.last = 0
+        return n
+
     def _account(self, prompt: str, resp_content: str, usage: dict | None,
                  metadata: dict | None = None) -> int:
         real = 0
@@ -175,6 +182,11 @@ class ScriptedLLM:
     @property
     def last_tokens(self) -> int:
         return int(getattr(self._local, "last", 0) or 0)
+
+    def consume_last_tokens(self) -> int:
+        n = self.last_tokens
+        self._local.last = 0
+        return n
 
     def text(self, prompt: str, system: str | None = None) -> str:
         for key, val in self.script.items():

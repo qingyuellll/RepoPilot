@@ -32,7 +32,8 @@ class ContextPacker:
             header = f"{f}:"
             block = [header]
             for ch in chunks:
-                sig = (ch["text"].splitlines()[0] if ch["text"].splitlines() else "").strip()
+                lines_of_text = ch["text"].splitlines()
+                sig = (lines_of_text[0] if lines_of_text else "").strip()
                 block.append(f"  ⋮ {sig[:110]}")
             block.append("  ⋮...")
             cost = est_tokens("\n".join(block))

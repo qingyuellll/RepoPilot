@@ -62,20 +62,30 @@ class HashEmbedder:
 
 
 class OpenAIEmbedder:
-    """走 OpenAI 兼容的 /v1/embeddings。"""
+    """走 OpenAI 兼容的 /v1/embeddings。
 
-    def __init__(self, model: str, api_key: str, base_url: str | None = None, batch: int = 64) -> None:
+    维度来源统一为配置的 `dim`：text-embedding-3 系列通过请求参数 `dimensions`
+    请求该维度；其他模型要求配置值等于模型原生维度，响应维度与配置不符时直接报错，
+    让配置错误在第一次调用就暴露。`signature` 在进程生命周期内保持不变。
+    """
+
+    def __init__(self, model: str, api_key: str, base_url: str | None = None,
+                 batch: int = 64, dim: int = 1536) -> None:
         self.model = model
         self.api_key = api_key
         self.base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
         self.batch = max(1, min(int(batch), 256))
         self.name = model
-        self.dim = 1536
+        self.dim = max(1, int(dim))
         self._client = None
 
     @property
     def signature(self) -> str:
         return f"openai:{self.model}:{self.dim}"
+
+    @property
+    def _supports_dimensions(self) -> bool:
+        return self.model.startswith("text-embedding-3")
 
     def _client_or_create(self):
         if self._client is None:
@@ -83,6 +93,12 @@ class OpenAIEmbedder:
 
             self._client = httpx.Client(timeout=60.0, follow_redirects=False)
         return self._client
+
+    def _request_body(self, chunk: list[str]) -> dict:
+        body: dict = {"model": self.model, "input": chunk}
+        if self._supports_dimensions:
+            body["dimensions"] = self.dim
+        return body
 
     def embed(self, texts: list[str]) -> np.ndarray:
         if not texts:
@@ -95,7 +111,7 @@ class OpenAIEmbedder:
                 r = client.post(
                     f"{self.base_url}/embeddings",
                     headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={"model": self.model, "input": chunk},
+                    json=self._request_body(chunk),
                 )
             except Exception as exc:  # noqa: BLE001 - 统一转成带上下文的可读错误
                 raise RuntimeError(f"embedding 请求失败: {type(exc).__name__}") from exc
@@ -109,7 +125,11 @@ class OpenAIEmbedder:
             out.extend(d["embedding"] for d in data)
         arr = np.array(out, dtype=np.float32)
         if arr.size and arr.ndim == 2 and arr.shape[0]:
-            self.dim = int(arr.shape[1])
+            actual = int(arr.shape[1])
+            if actual != self.dim:
+                raise RuntimeError(
+                    f"embedding 返回维度 {actual} 与 REPOPILOT_EMBED_DIM={self.dim} 不一致；"
+                    f"把 REPOPILOT_EMBED_DIM 设为 {actual}，或换用支持 dimensions 参数的模型")
             arr = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-9)
         return arr
 
@@ -123,7 +143,7 @@ def get_embedder(provider: str, dim: int = 256, model: str = "", api_key: str | 
                  base_url: str | None = None) -> Embedder:
     if provider == "openai":
         if api_key:
-            return OpenAIEmbedder(model or "text-embedding-3-small", api_key, base_url)
+            return OpenAIEmbedder(model or "text-embedding-3-small", api_key, base_url, dim=dim)
         log.warning("REPOPILOT_EMBED_PROVIDER=openai 但未提供 API Key，降级为离线 hash 向量")
     return HashEmbedder(dim)
 

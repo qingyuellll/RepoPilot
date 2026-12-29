@@ -142,12 +142,12 @@ def test_import_resolver_python_java_go_c():
 def test_store_derives_language_from_path(tmp_path):
     store = Store(tmp_path / "index.db")
     try:
-        store.upsert_file("cmd/main.go", "sha", 1.0, 10, False, "")
-        store.upsert_file("src/Foo.java", "sha", 1.0, 10, True, "")
+        store.upsert_file("cmd/main.go", "sha", 1.0, 10, "")
+        store.upsert_file("src/Foo.java", "sha", 1.0, 10, "")
         rows = store.file_rows()
         assert rows["cmd/main.go"]["lang"] == "go"
         assert rows["src/Foo.java"]["lang"] == "java"
-        assert rows["src/Foo.java"]["is_test"] == 1
+        assert "is_test" not in rows["cmd/main.go"].keys()
     finally:
         store.close()
 

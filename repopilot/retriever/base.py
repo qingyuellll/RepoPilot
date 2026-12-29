@@ -5,7 +5,6 @@ Evidence 里刻意保留 `route`：所有消融实验的归因、所有"为什�
 """
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import dataclass, field
 
 
@@ -48,12 +47,3 @@ class FileHit:
         return {"file": self.file, "score": round(self.score, 4),
                 "routes": self.routes, "symbols": self.symbols[:5],
                 "tokens": self.tokens}
-
-
-def chunk_row_to_evidence(row: sqlite3.Row, route: str, score: float, reason: str = "") -> Evidence:
-    return Evidence(
-        chunk_id=row["id"], symbol_id=row["symbol_id"], file=row["file"],
-        start=row["start"], end=row["end"], label=row["symbol_id"],
-        route=route, score=score, reason=reason, text=row["text"],
-        tokens=row["tokens"] or 0,
-    )

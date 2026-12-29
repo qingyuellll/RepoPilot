@@ -23,27 +23,35 @@ def is_test_baseline(rel: str) -> bool:
     return is_test_path(str(rel).replace("\\", "/"))
 
 
-def diff_test_paths(patch: str) -> list[str]:
-    """补丁中触及测试基线的路径，按出现顺序去重。"""
-    found: list[str] = []
+def _raw_diff_paths(patch: str):
+    """逐个产出补丁头里的原始路径（保留 a/ b/ 前缀与 /dev/null）。"""
     for line in (patch or "").splitlines():
-        raw_paths: list[str] = []
         match = _DIFF_PATH.match(line)
         if match:
-            raw_paths.append(match.group(1))
+            yield match.group(1)
         match = _DIFF_GIT.match(line)
         if match:
-            raw_paths.extend(match.groups())
+            yield from match.groups()
         match = _RENAME.match(line)
         if match:
-            raw_paths.append(match.group(1).strip())
-        for raw in raw_paths:
-            if raw == "/dev/null":
-                continue
-            name = raw[2:] if raw.startswith(("a/", "b/")) else raw
-            if is_test_baseline(name) and name not in found:
-                found.append(name)
+            yield match.group(1).strip()
+
+
+def diff_paths(patch: str) -> list[str]:
+    """补丁涉及的全部相对路径，按出现顺序去重并跳过 /dev/null。"""
+    found: list[str] = []
+    for raw in _raw_diff_paths(patch):
+        if raw == "/dev/null":
+            continue
+        name = raw[2:] if raw.startswith(("a/", "b/")) else raw
+        if name and name not in found:
+            found.append(name)
     return found
+
+
+def diff_test_paths(patch: str) -> list[str]:
+    """补丁中触及测试基线的路径，按出现顺序去重。"""
+    return [name for name in diff_paths(patch) if is_test_baseline(name)]
 
 
 def judge(result: "RunResult") -> tuple[bool, str]:
